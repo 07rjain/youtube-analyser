@@ -13,7 +13,7 @@ import type {
   GeminiModelId,
   PlayerAction,
 } from "@/types/transcript";
-import { formatGeminiError, parseTimeToSeconds } from "./gemini";
+import { classifyGeminiError, parseTimeToSeconds } from "./gemini";
 import { formatTimestamp } from "./youtube";
 
 const INSPECT_FRAMES_TOOL: FunctionDeclaration = {
@@ -132,12 +132,14 @@ async function executeFrameInspection(
   duration: number,
   rawArgs: Record<string, unknown>
 ): Promise<{ record: FrameInspectionRecord; observation: string }> {
-  const rawStart = Number(rawArgs.startSeconds ?? 0);
-  const rawEnd = Number(rawArgs.endSeconds ?? rawStart + 15);
+  const requestedStart = Number(rawArgs.startSeconds ?? 0);
+  const rawStart = Number.isFinite(requestedStart) ? requestedStart : 0;
+  const requestedEnd = Number(rawArgs.endSeconds ?? rawStart + 15);
+  const rawEnd = Number.isFinite(requestedEnd) ? requestedEnd : rawStart + 15;
   const rawFps = Number(rawArgs.fps ?? 1.5);
   const focus =
     typeof rawArgs.focus === "string" && rawArgs.focus.trim()
-      ? rawArgs.focus.trim()
+      ? rawArgs.focus.trim().slice(0, 500)
       : "Describe everything visible on screen, including any code, slides, text, or diagrams.";
 
   const safeDuration = Math.max(duration || 600, 10);
@@ -276,6 +278,8 @@ export async function runVideoChatWithGemini(
 
   try {
     const MAX_TOOL_ROUNDS = 4;
+    const MAX_FRAME_ATTEMPTS = 3;
+    let frameAttempts = 0;
 
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
       const response = await ai.models.generateContent({
@@ -316,6 +320,17 @@ export async function runVideoChatWithGemini(
         const args = (call.args || {}) as Record<string, unknown>;
 
         if (callName === "inspect_video_frames" && !req.isDemo) {
+          if (frameAttempts >= MAX_FRAME_ATTEMPTS) {
+            responseParts.push({
+              functionResponse: {
+                id: call.id,
+                name: callName,
+                response: { error: "Frame inspection limit reached. Answer using the available context." },
+              },
+            });
+            continue;
+          }
+          frameAttempts++;
           try {
             const { record, observation } = await executeFrameInspection(
               ai,
@@ -335,17 +350,12 @@ export async function runVideoChatWithGemini(
                 },
               },
             });
-          } catch (inspectErr) {
+          } catch {
             responseParts.push({
               functionResponse: {
                 id: call.id,
                 name: callName,
-                response: {
-                  error:
-                    inspectErr instanceof Error
-                      ? inspectErr.message
-                      : "Frame inspection failed.",
-                },
+                response: { error: "Frame inspection failed. Use the transcript to answer if possible." },
               },
             });
           }
@@ -398,6 +408,6 @@ export async function runVideoChatWithGemini(
       modelUsed: model,
     };
   } catch (err) {
-    throw new Error(formatGeminiError(err, model));
+    throw classifyGeminiError(err);
   }
 }

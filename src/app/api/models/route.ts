@@ -1,37 +1,26 @@
 import { NextResponse } from "next/server";
+import { limitGeminiRequests, readJsonObject, requestGeminiKey } from "@/lib/api-request";
 import { DEFAULT_GEMINI_MODELS, listLiveGeminiModels } from "@/lib/models";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
-  let bodyKey = "";
-  try {
-    const body = (await request.json()) as { geminiApiKey?: string };
-    bodyKey = body.geminiApiKey?.trim() || "";
-  } catch {
-    // Allow empty body
-  }
+  const body = await readJsonObject(request, 4_096, true);
+  if (body instanceof NextResponse) return body;
+  const apiKey = requestGeminiKey(body.geminiApiKey);
+  if (apiKey instanceof NextResponse) return apiKey;
 
-  const apiKey =
-    bodyKey ||
-    process.env.GEMINI_API_KEY?.trim() ||
-    process.env.GOOGLE_API_KEY?.trim();
+  const fallback = () => NextResponse.json({ models: DEFAULT_GEMINI_MODELS, live: false });
+  if (!apiKey) return fallback();
 
-  if (!apiKey) {
-    return NextResponse.json({
-      models: DEFAULT_GEMINI_MODELS,
-      live: false,
-    });
-  }
+  const limited = limitGeminiRequests(request, "models");
+  if (limited) return limited;
 
   try {
     const models = await listLiveGeminiModels(apiKey);
     return NextResponse.json({ models, live: true });
   } catch {
-    return NextResponse.json({
-      models: DEFAULT_GEMINI_MODELS,
-      live: false,
-    });
+    return fallback();
   }
 }

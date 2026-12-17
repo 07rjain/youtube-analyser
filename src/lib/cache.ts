@@ -1,51 +1,59 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import type { GeminiModelId, TranscriptResponse } from "@/types/transcript";
 
-const CACHE_DIR = path.join(process.cwd(), ".cache", "transcripts");
-const memoryCache = new Map<string, TranscriptResponse>();
+const TTL_MS = 60 * 60_000;
+const MAX_ENTRIES = 24;
+const MAX_BYTES = 16 * 1024 * 1024;
+
+const cache = new Map<string, { data: TranscriptResponse; bytes: number; expiresAt: number }>();
+let bytesInCache = 0;
 
 function cacheKey(videoId: string, model: GeminiModelId): string {
-  return `v2_${videoId}_${model.replace(/[^a-zA-Z0-9._-]/g, "")}`;
+  return JSON.stringify([videoId, model]);
 }
 
-export async function getCachedTranscript(
+function removeEntry(key: string) {
+  const entry = cache.get(key);
+  if (!entry) return;
+  bytesInCache -= entry.bytes;
+  cache.delete(key);
+}
+
+export function getCachedTranscript(
   videoId: string,
   model: GeminiModelId
-): Promise<TranscriptResponse | null> {
+): TranscriptResponse | null {
   const key = cacheKey(videoId, model);
-  const inMem = memoryCache.get(key);
-  if (inMem) {
-    return { ...inMem, cached: true };
-  }
-
-  try {
-    const raw = await fs.readFile(path.join(CACHE_DIR, `${key}.json`), "utf8");
-    const parsed = JSON.parse(raw) as TranscriptResponse;
-    memoryCache.set(key, parsed);
-    return { ...parsed, cached: true };
-  } catch {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    removeEntry(key);
     return null;
   }
+  cache.delete(key);
+  cache.set(key, entry);
+  return { ...entry.data, cached: true };
 }
 
-export async function setCachedTranscript(
+export function setCachedTranscript(
   videoId: string,
   model: GeminiModelId,
   data: TranscriptResponse
-): Promise<void> {
+): void {
   const key = cacheKey(videoId, model);
-  const toStore: TranscriptResponse = { ...data, cached: false };
-  memoryCache.set(key, toStore);
+  const now = Date.now();
+  const bytes = Buffer.byteLength(JSON.stringify(data));
 
-  try {
-    await fs.mkdir(CACHE_DIR, { recursive: true });
-    await fs.writeFile(
-      path.join(CACHE_DIR, `${key}.json`),
-      JSON.stringify(toStore),
-      "utf8"
-    );
-  } catch {
-    // Non-fatal if filesystem is read-only
+  removeEntry(key);
+  if (bytes > MAX_BYTES) return;
+  for (const [id, entry] of cache) {
+    if (entry.expiresAt <= now) removeEntry(id);
   }
+  while (cache.size >= MAX_ENTRIES || bytesInCache + bytes > MAX_BYTES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    removeEntry(oldest);
+  }
+
+  cache.set(key, { data, bytes, expiresAt: now + TTL_MS });
+  bytesInCache += bytes;
 }

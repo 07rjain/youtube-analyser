@@ -1,10 +1,12 @@
 import type {
+  ChatMessage,
+  SpeakerInfo,
   SponsoredSegment,
   TranscriptResponse,
   TranscriptTurn,
   TranscriptWord,
 } from "@/types/transcript";
-import { buildSpeakerSummaries } from "./youtube";
+import { buildSpeakerSummaries, formatTimestamp } from "./youtube";
 
 interface DemoSeed {
   speakerId: string;
@@ -18,13 +20,13 @@ const DEMO_SEEDS: DemoSeed[] = [
     speakerId: "speaker_1",
     start: 0.4,
     end: 7.4,
-    text: "Welcome back everyone. Today we are exploring how Gemini watches YouTube videos directly and turns any discussion into a live transcript.",
+    text: "Start with a real story. Ask someone to walk you through the last time the problem came up.",
   },
   {
     speakerId: "speaker_2",
     start: 7.9,
     end: 15.2,
-    text: "What makes this so clean is that Gemini identifies every speaker, syncs the words, and lets you ask questions or build code directly from the video.",
+    text: "Then ask what they tried. If they made a spreadsheet or found a workaround, that tells you where the problem actually hurts.",
   },
   {
     speakerId: "speaker_1",
@@ -36,7 +38,7 @@ const DEMO_SEEDS: DemoSeed[] = [
     speakerId: "speaker_2",
     start: 23.5,
     end: 31.8,
-    text: "And back to the core topic! With auto-skip enabled, you jump straight past sponsor reads and ask AI to inspect frames or take over playback anytime.",
+    text: "Before moving on, ask what happened next. People remember a specific moment better than they can predict what they would do in the future.",
   },
 ];
 
@@ -91,7 +93,7 @@ export function getDemoTranscript(): TranscriptResponse {
 
   return {
     videoId: "demo-conversation",
-    title: "Interactive Demo: Gemini Synced Conversation + Ad Skip",
+    title: "Better interview questions",
     channel: "TubeScript Studio",
     thumbnailUrl: "",
     duration: 32.5,
@@ -101,5 +103,58 @@ export function getDemoTranscript(): TranscriptResponse {
     speakers,
     turns,
     sponsoredSegments: DEMO_ADS,
+  };
+}
+
+export const DEMO_QUESTIONS = [
+  {
+    question: "How should I start an interview?",
+    answer: "Ask for a specific story. Maya suggests **“Walk me through the last time the problem came up.”** It gives you something concrete to follow up on.",
+    keywords: /\b(start|opening|begin|story|first)\b/i,
+    turn: 0,
+    label: "Start with a story",
+  },
+  {
+    question: "What should I ask next?",
+    answer: "Ask what they tried. Devon points to spreadsheets and other workarounds as clues that the problem matters.",
+    keywords: /\b(workarounds?|spreadsheet|tried|follow.up|next question)\b/i,
+    turn: 1,
+    label: "Look for workarounds",
+  },
+  {
+    question: "Why ask what happened next?",
+    answer: "It keeps the conversation grounded in a real event. People can usually recall a specific moment more easily than they can predict what they would do.",
+    keywords: /\b(why|happened|recall|future|remember|predict)\b/i,
+    turn: 3,
+    label: "Follow the story",
+  },
+] as const;
+
+export function answerDemoQuestion(
+  question: string,
+  transcript: TranscriptResponse,
+  speakersById: Record<string, SpeakerInfo>
+): Pick<ChatMessage, "content" | "citations"> {
+  const preset = DEMO_QUESTIONS.find((item) => item.question === question);
+  const searchTerms = question.toLowerCase().match(/[a-z][a-z-]{3,}/g) ?? [];
+  const stopWords = new Set(["what", "when", "where", "which", "with", "does", "they", "about", "this", "should", "would", "could", "tell", "mention"]);
+  const terms = searchTerms.filter((term) => !stopWords.has(term));
+  const directMatch = preset ? undefined : transcript.turns.flatMap((turn) => {
+    const match = turn.words.find((word) => terms.some((term) => word.text.toLowerCase().replace(/[^a-z-]/g, "") === term));
+    if (!match) return [];
+    const score = turn.words.filter((word) => terms.includes(word.text.toLowerCase().replace(/[^a-z-]/g, ""))).length;
+    return [{ turn, word: match, score }];
+  }).sort((a, b) => b.score - a.score)[0];
+  const suggestedAnswer = preset ?? (directMatch ? undefined : DEMO_QUESTIONS.find((item) => item.keywords.test(question)));
+  const turn = suggestedAnswer ? transcript.turns[suggestedAnswer.turn] : directMatch?.turn;
+  const start = directMatch?.word.start ?? turn?.start;
+  const speaker = turn ? speakersById[turn.speakerId]?.label ?? "The speaker" : "";
+  const answer = suggestedAnswer?.answer ?? (turn
+    ? `${speaker} says: “${turn.words.map((word) => word.text).join(" ")}”`
+    : "This sample chat can find moments in the interview demo. Try asking about a specific word or topic, or connect Gemini for broader answers.");
+  const label = suggestedAnswer?.label ?? (directMatch ? `${speaker} on ${directMatch.word.text.replace(/[^\w-]/g, "")}` : "");
+  return {
+    content: answer,
+    citations: start !== undefined ? [{ start, label: `${formatTimestamp(start)}  ${label}` }] : undefined,
   };
 }

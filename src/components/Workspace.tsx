@@ -4,29 +4,30 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AudioLines,
-  Bot,
+  ChevronDown,
   ExternalLink,
-  Eye,
   FastForward,
   FileText,
-  KeyRound,
   Loader2,
-  MessageSquareText,
+  MessageCircle,
+  Play,
+  Plus,
   RefreshCw,
-  Send,
-  ShieldAlert,
-  Sparkles,
-  Users,
-  Zap,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import { ApiKeyModal } from "./ApiKeyModal";
 import { SpeakerSidebar } from "./SpeakerSidebar";
 import { SponsorSegmentsCard } from "./SponsorSegmentsCard";
+import { TranscriptPreview } from "./TranscriptPreview";
 import { TranscriptViewer } from "./TranscriptViewer";
 import { UrlInputBar } from "./UrlInputBar";
 import { VideoChatPanel } from "./VideoChatPanel";
 import { YouTubePlayer, type YouTubePlayerHandle } from "./YouTubePlayer";
 import { DEFAULT_GEMINI_MODELS, DEFAULT_MODEL_ID } from "@/lib/model-presets";
+import { answerDemoQuestion } from "@/lib/demo";
 import { formatTimestamp } from "@/lib/youtube";
 import type {
   ApiStatusResponse,
@@ -54,11 +55,10 @@ function findActiveIndices(
 ): {
   turnId: string | null;
   wordId: string | null;
-  wordText: string | null;
   speakerId: string | null;
 } {
   if (turns.length === 0) {
-    return { turnId: null, wordId: null, wordText: null, speakerId: null };
+    return { turnId: null, wordId: null, speakerId: null };
   }
 
   let lo = 0;
@@ -76,12 +76,12 @@ function findActiveIndices(
   }
 
   if (candidateIdx === -1) {
-    return { turnId: null, wordId: null, wordText: null, speakerId: null };
+    return { turnId: null, wordId: null, speakerId: null };
   }
 
   const turn = turns[candidateIdx];
   if (time > turn.end + 0.45) {
-    return { turnId: null, wordId: null, wordText: null, speakerId: null };
+    return { turnId: null, wordId: null, speakerId: null };
   }
 
   const words = turn.words;
@@ -105,18 +105,22 @@ function findActiveIndices(
   return {
     turnId: turn.id,
     wordId: activeWord?.id ?? null,
-    wordText: activeWord?.text ?? null,
     speakerId: turn.speakerId,
   };
 }
 
 export function Workspace() {
+  const videoOptionsRef = useRef<HTMLDialogElement>(null);
+  const sheetDragStart = useRef<number | null>(null);
+  const videoHeadingRef = useRef<HTMLHeadingElement>(null);
+  const chatController = useRef<AbortController | null>(null);
   const playerRef = useRef<YouTubePlayerHandle | null>(null);
+  const workspaceGridRef = useRef<HTMLDivElement>(null);
+  const searchAnchorRef = useRef<HTMLDivElement>(null);
 
   const [url, setUrl] = useState("");
   const [model, setModel] = useState<GeminiModelId>(DEFAULT_MODEL_ID);
   const [models, setModels] = useState<GeminiModelOption[]>(DEFAULT_GEMINI_MODELS);
-  const [liveModelsLoaded, setLiveModelsLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [missingKeyError, setMissingKeyError] = useState(false);
@@ -124,13 +128,16 @@ export function Workspace() {
 
   // Playback sync
   const [currentTime, setCurrentTime] = useState(0);
+  const [compactPlayer, setCompactPlayer] = useState(false);
+  const [showSearchShortcut, setShowSearchShortcut] = useState(false);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
 
   // Right pane tab: Live Transcript vs AI Chat
   const [rightTab, setRightTab] = useState<"transcript" | "chat">("transcript");
-
-  // Quick-ask bar under video
-  const [quickQuestion, setQuickQuestion] = useState("");
 
   // AI Chat state
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -169,11 +176,9 @@ export function Workspace() {
       if (!res.ok) return;
       const data = (await res.json()) as {
         models?: GeminiModelOption[];
-        live?: boolean;
       };
       if (Array.isArray(data.models) && data.models.length > 0) {
         setModels(data.models);
-        setLiveModelsLoaded(Boolean(data.live));
         setModel((prev) =>
           data.models!.some((m) => m.id === prev) ? prev : data.models![0].id
         );
@@ -234,7 +239,6 @@ export function Workspace() {
       refreshLiveModels(key);
     } else if (!hasEnvKey) {
       setModels(DEFAULT_GEMINI_MODELS);
-      setLiveModelsLoaded(false);
     }
     try {
       if (key) {
@@ -335,6 +339,9 @@ export function Workspace() {
           throw new Error(data.error || `Request failed (${res.status}).`);
         }
 
+        chatController.current?.abort();
+        chatController.current = null;
+        setChatLoading(false);
         setTranscript(data);
         setSpeakerRenames({});
         setFilteredSpeakerId(null);
@@ -345,6 +352,7 @@ export function Workspace() {
         bypassedAdIdsRef.current.clear();
         setCurrentTime(0);
         setIsPlaying(false);
+        setPlaybackRate(1);
       } catch (err) {
         setError(
           err instanceof Error ? err.message : "Could not transcribe video."
@@ -356,12 +364,61 @@ export function Workspace() {
     [url, model, hasGeminiKey, geminiApiKey]
   );
 
-  // Global keyboard shortcuts when not typing
+  useEffect(() => {
+    if (transcript) {
+      window.scrollTo({ top: 0 });
+      videoHeadingRef.current?.focus({ preventScroll: true });
+    }
+  }, [transcript]);
+
+  useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 960px)");
+    const closeOnDesktop = () => {
+      if (desktop.matches) videoOptionsRef.current?.close();
+    };
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, []);
+
+  useEffect(() => {
+    if (!transcript) return;
+    const compactViewport = window.matchMedia("(max-width: 639px) and (min-height: 600px)");
+    const updatePlayerSize = () => {
+      const titleBottom = videoHeadingRef.current?.parentElement?.getBoundingClientRect().bottom ?? 0;
+      const compact = compactViewport.matches && titleBottom < 24;
+      setCompactPlayer(compact);
+      const playerBottom = workspaceGridRef.current?.querySelector(".player-card")?.getBoundingClientRect().bottom ?? 0;
+      const anchorTop = searchAnchorRef.current?.getBoundingClientRect().top ?? Infinity;
+      setShowSearchShortcut(compact && anchorTop < playerBottom - 22);
+    };
+    updatePlayerSize();
+    window.addEventListener("scroll", updatePlayerSize, { passive: true });
+    compactViewport.addEventListener("change", updatePlayerSize);
+    return () => {
+      window.removeEventListener("scroll", updatePlayerSize);
+      compactViewport.removeEventListener("change", updatePlayerSize);
+    };
+  }, [transcript]);
+
+  useEffect(() => {
+    const grid = workspaceGridRef.current;
+    const player = grid?.querySelector(".player-card");
+    if (!grid || !player) return;
+    const observer = new ResizeObserver(() => {
+      grid.style.setProperty("--player-height", `${player.getBoundingClientRect().height}px`);
+    });
+    observer.observe(player);
+    return () => observer.disconnect();
+  }, [transcript]);
+
+  // Global keyboard shortcuts when focus is outside controls
   useEffect(() => {
     if (!transcript) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if ((e.target as HTMLElement | null)?.closest(
+        'input, textarea, select, button, summary, a, [contenteditable], [role="button"], [role="tab"]'
+      )) return;
 
       if (e.code === "Space") {
         e.preventDefault();
@@ -394,7 +451,7 @@ export function Workspace() {
 
   const active = useMemo(() => {
     if (!transcript) {
-      return { turnId: null, wordId: null, wordText: null, speakerId: null };
+      return { turnId: null, wordId: null, speakerId: null };
     }
     return findActiveIndices(transcript.turns, currentTime);
   }, [transcript, currentTime]);
@@ -418,7 +475,7 @@ export function Workspace() {
       messageText: string,
       opts?: { forceInspectCurrentFrame?: boolean }
     ) => {
-      if (!transcript || !messageText.trim()) return;
+      if (!transcript || !messageText.trim() || chatController.current) return;
 
       if (!hasGeminiKey) {
         setApiKeyModalOpen(true);
@@ -437,16 +494,19 @@ export function Workspace() {
         createdAt: Date.now(),
       };
 
-      const prevHistory = chatMessages.map((m) => ({
+      const prevHistory = chatMessages.slice(-16).map((m) => ({
         role: m.role,
         content: m.content,
       }));
 
       setChatMessages((prev) => [...prev, userMsg]);
       setChatLoading(true);
+      const controller = new AbortController();
+      chatController.current = controller;
 
       try {
         const res = await fetch("/api/chat", {
+          signal: controller.signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -478,6 +538,8 @@ export function Workspace() {
           code?: string;
         };
 
+        if (controller.signal.aborted) return;
+
         if (!res.ok) {
           if (data.code === "MISSING_API_KEY") {
             setMissingKeyError(true);
@@ -505,6 +567,7 @@ export function Workspace() {
           executePlayerAction(lastAction);
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         const msg =
           err instanceof Error ? err.message : "Could not get an AI answer.";
         setChatMessages((prev) => [
@@ -517,7 +580,10 @@ export function Workspace() {
           },
         ]);
       } finally {
-        setChatLoading(false);
+        if (chatController.current === controller) {
+          chatController.current = null;
+          setChatLoading(false);
+        }
       }
     },
     [
@@ -553,477 +619,337 @@ export function Workspace() {
     playerRef.current?.seekTo(seconds, autoPlay);
   }, []);
 
-  const handleQuickAskSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = quickQuestion.trim();
-    if (!q || chatLoading) return;
-    setQuickQuestion("");
-    handleSendChat(q);
+  const handleDemoQuestion = (question: string) => {
+    if (transcript?.model !== "demo") return;
+    const response = answerDemoQuestion(question, transcript, speakersById);
+    const now = Date.now();
+
+    setChatMessages((messages) => [
+      ...messages,
+      { id: `demo_q_${now}`, role: "user", content: question, createdAt: now },
+      {
+        id: `demo_a_${now}`, role: "assistant", createdAt: now, ...response,
+      },
+    ]);
   };
 
-  return (
-    <div className="min-h-screen bg-[#080a0f] text-zinc-100">
-      {/* Ambient glow */}
-      <div className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="absolute -top-40 left-1/2 h-[420px] w-[760px] -translate-x-1/2 rounded-full bg-indigo-600/12 blur-[120px]" />
-        <div className="absolute right-0 bottom-0 h-[320px] w-[420px] rounded-full bg-emerald-600/8 blur-[120px]" />
-      </div>
+  const activeCaptionWords = useMemo(() => {
+    if (!transcript || !active.wordId) return [];
+    const words = transcript.turns.find((turn) => turn.id === active.turnId)?.words;
+    if (!words) return [];
+    const index = words.findIndex((word) => word.id === active.wordId);
+    if (index < 0) return [];
+    const start = Math.floor(index / 7) * 7;
+    return words.slice(start, start + 7);
+  }, [transcript, active.turnId, active.wordId]);
 
-      {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.06] bg-[#080a0f]/85 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6">
-          <button
-            type="button"
-            onClick={() => {
-              setTranscript(null);
-              setError(null);
+  const focusTranscriptSearch = () => {
+    const grid = workspaceGridRef.current;
+    const search = grid?.querySelector<HTMLInputElement>(".transcript-search input");
+    const toolbar = grid?.querySelector(".transcript-tools");
+    const tabs = grid?.querySelector(".reader-controls");
+    if (!search || !toolbar || !tabs) return;
+    const offset = toolbar.getBoundingClientRect().top - tabs.getBoundingClientRect().bottom;
+    if (offset < 0) window.scrollBy({ top: offset - 6, behavior: "instant" });
+    search.focus({ preventScroll: true });
+  };
+
+  const goHome = () => {
+    chatController.current?.abort();
+    chatController.current = null;
+    setChatLoading(false);
+    setTranscript(null);
+    setError(null);
+    setMissingKeyError(false);
+    setUrl("");
+  };
+
+  const showDemo = () => void runTranscribe({ demo: true });
+  const isDemo = transcript?.model === "demo";
+
+  const videoOptions = transcript && (
+    <div className="video-options-grid grid gap-3">
+      <SponsorSegmentsCard
+        segments={transcript.sponsoredSegments || []}
+        autoSkipAds={autoSkipAds}
+        onToggleAutoSkip={() => setAutoSkipAds((value) => !value)}
+        onSeekTo={(seconds) => {
+          handleSeekToTime(seconds);
+          videoOptionsRef.current?.close();
+        }}
+      />
+      {transcript.transcriptMode !== "visual" && (
+        <section className="rounded-xl border border-line bg-surface">
+          <h3 className="px-4 py-3 text-sm font-bold">Speakers</h3>
+          <SpeakerSidebar
+            speakers={speakersWithRenames}
+            activeSpeakerId={active.speakerId}
+            filteredSpeakerId={filteredSpeakerId}
+            onSelectFilter={(speaker) => {
+              setFilteredSpeakerId(speaker);
+              setRightTab("transcript");
+              videoOptionsRef.current?.close();
             }}
-            className="flex items-center gap-2.5 text-left"
-          >
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-emerald-400 text-zinc-950 shadow-md shadow-indigo-500/20">
-              <AudioLines className="h-4 w-4 stroke-[2.5]" />
-            </div>
-            <div>
-              <span className="text-sm font-bold tracking-tight text-white">
-                TubeScript
-              </span>
-              <span className="ml-2 rounded-full border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
-                Gemini 4
-              </span>
-            </div>
-          </button>
+            onRenameSpeaker={handleRenameSpeaker}
+          />
+        </section>
+      )}
+    </div>
+  );
 
-          {transcript && (
-            <div className="w-full flex-1 md:max-w-2xl">
-              <UrlInputBar
-                url={url}
-                model={model}
-                models={models}
-                liveModelsLoaded={liveModelsLoaded}
-                loading={loading}
-                compact
-                hasGeminiKey={hasGeminiKey}
-                onUrlChange={setUrl}
-                onModelChange={handleModelChange}
-                onSubmit={(u) => runTranscribe({ overrideUrl: u })}
-                onTryDemo={() => runTranscribe({ demo: true })}
-                onOpenApiKey={() => setApiKeyModalOpen(true)}
-              />
-            </div>
-          )}
+  return (
+    <>
+      <header className="border-b border-line bg-surface">
+        <div className="shell flex min-h-15 sm:min-h-17 items-center justify-between gap-3">
+          <button type="button" onClick={goHome} disabled={loading} className="flex items-center gap-2.5 rounded-lg text-left" aria-label="TubeScript home">
+            <span className="grid size-9 place-items-center rounded-[10px] bg-accent text-white">
+              <AudioLines size={21} aria-hidden="true" />
+            </span>
+            <span className="text-[17px] font-extrabold tracking-tight">TubeScript</span>
+          </button>
+          <div className="flex items-center gap-1.5 sm:gap-3">
+            {transcript && (
+              <button type="button" className="button-quiet" onClick={goHome} disabled={loading}>
+                <Plus size={16} aria-hidden="true" /> <span>New video</span>
+              </button>
+            )}
+            <button type="button" className="button-plain" onClick={() => setApiKeyModalOpen(true)} aria-label="Settings">
+              <Settings size={17} aria-hidden="true" /> <span className={transcript ? "hidden sm:inline" : ""}>Settings</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="relative z-10 mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
-        {/* Error Banner */}
+      <main className="shell py-4 sm:py-8">
         {error && (
-          <div className="mx-auto mb-5 max-w-3xl rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                <div>
-                  <p>{error}</p>
-                  {missingKeyError && (
-                    <button
-                      type="button"
-                      onClick={() => setApiKeyModalOpen(true)}
-                      className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-amber-400/20 px-3 py-1.5 text-xs font-semibold text-amber-200 ring-1 ring-amber-400/40 transition hover:bg-amber-400/30"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" />
-                      Add Gemini API Key
-                    </button>
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setMissingKeyError(false);
-                }}
-                className="shrink-0 text-xs font-medium text-rose-300 hover:text-white"
-              >
-                Dismiss
-              </button>
+          <div role="alert" className="mx-auto mb-5 flex max-w-3xl items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">
+            <AlertCircle size={18} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 flex-1 wrap-anywhere">
+              <p>{error}</p>
+              {missingKeyError && (
+                <button type="button" className="mt-2 font-bold underline" onClick={() => setApiKeyModalOpen(true)}>Open settings</button>
+              )}
             </div>
+            <button type="button" className="font-bold" onClick={() => { setError(null); setMissingKeyError(false); }}>Dismiss</button>
           </div>
         )}
 
-        {/* Loading Banner */}
         {loading && (
-          <div className="mx-auto mb-5 flex max-w-2xl items-center gap-3 rounded-2xl border border-indigo-400/25 bg-indigo-500/10 px-4 py-3 text-xs text-indigo-200">
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
-            <span>
-              <strong>{model}</strong> is watching the video, transcribing
-              speakers (or visual scenes if silent), and flagging any ad/sponsor
-              segments...
-            </span>
+          <div role="status" className="mx-auto mb-5 flex max-w-2xl items-center gap-3 rounded-xl bg-accent-soft px-4 py-3 text-sm text-accent">
+            <Loader2 size={16} className="shrink-0 animate-spin" aria-hidden="true" />
+            Analyzing the video. Longer videos can take a few minutes.
           </div>
         )}
 
         {!transcript ? (
-          /* Hero Landing */
-          <div className="flex min-h-[calc(100vh-11rem)] flex-col items-center justify-center py-8 text-center">
-            <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-indigo-400/25 bg-indigo-500/10 px-3.5 py-1.5 text-xs font-medium text-indigo-200">
-              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-              Direct YouTube understanding + AI Video Chat powered by Gemini
-            </div>
-
-            <h1 className="max-w-3xl bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text text-4xl font-bold tracking-tight text-transparent sm:text-5xl">
-              Read, ask, and build from any YouTube video.
-            </h1>
-
-            <p className="mt-4 mb-8 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
-              Paste any public YouTube link. Gemini transcribes every speaker,
-              auto-skips sponsor reads, lets you chat with the video (including
-              inspecting high-res frames &amp; silent videos), and writes
-              complete code on top of what&apos;s shown.
-            </p>
-
-            <UrlInputBar
-              url={url}
-              model={model}
-              models={models}
-              liveModelsLoaded={liveModelsLoaded}
-              loading={loading}
-              hasGeminiKey={hasGeminiKey}
-              onUrlChange={setUrl}
-              onModelChange={handleModelChange}
-              onSubmit={(u) => runTranscribe({ overrideUrl: u })}
-              onTryDemo={() => runTranscribe({ demo: true })}
-              onOpenApiKey={() => setApiKeyModalOpen(true)}
-            />
-
-            <div className="mt-14 grid w-full max-w-4xl grid-cols-1 gap-4 text-left sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-                <div className="mb-2.5 flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-300">
-                  <Zap className="h-4 w-4" />
-                </div>
-                <h3 className="text-sm font-semibold text-white">
-                  Synced Word Pop-Out
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Live speaker highlighting &amp; word pop-out synced to the
-                  official YouTube IFrame Player.
-                </p>
+          <div className="landing-grid mx-auto grid max-w-6xl items-center gap-8 py-3 min-[960px]:grid-cols-[1.05fr_1fr] min-[960px]:gap-16">
+            <section aria-labelledby="landing-title" className="max-w-[550px]">
+              <h1 id="landing-title" className="font-[family-name:var(--font-display)] text-[clamp(2.65rem,5.7vw,5.1rem)] leading-[0.98] font-bold tracking-[-0.035em]">
+                YouTube,<br /> at your pace.
+              </h1>
+              <p className="mt-5 max-w-[410px] text-base leading-relaxed text-muted sm:text-lg">
+                Read a synced transcript, skip sponsor breaks, and ask questions with timestamped answers.
+              </p>
+              <div className="mt-5 sm:mt-7">
+                <UrlInputBar url={url} loading={loading} onUrlChange={setUrl} onSubmit={() => void runTranscribe()} />
               </div>
-
-              <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-                <div className="mb-2.5 flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-300">
-                  <Eye className="h-4 w-4" />
-                </div>
-                <h3 className="text-sm font-semibold text-white">
-                  Frame Inspection &amp; Silent Videos
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  AI zooms into high-res video frames to read code/slides on
-                  screen — works even with zero voice!
+              {!hasGeminiKey && (
+                <p className="mt-2.5 text-sm leading-relaxed text-muted">
+                  Transcribing a YouTube video requires a <button type="button" className="rounded-sm font-bold text-accent underline underline-offset-2" onClick={() => setApiKeyModalOpen(true)}>Gemini key</button>.
                 </p>
-              </div>
-
-              <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-                <div className="mb-2.5 flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
-                  <ShieldAlert className="h-4 w-4" />
-                </div>
-                <h3 className="text-sm font-semibold text-white">
-                  Auto-Skip Sponsors &amp; Ads
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Gemini flags embedded sponsor reads and sales pitches so
-                  playback jumps right past them.
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-                <div className="mb-2.5 flex h-8 w-8 items-center justify-center rounded-lg bg-violet-500/15 text-violet-300">
-                  <MessageSquareText className="h-4 w-4" />
-                </div>
-                <h3 className="text-sm font-semibold text-white">
-                  Chat + Build with AI
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Ask anything, jump straight to relevant timestamps, or have
-                  Gemini build full code from partial snippets.
-                </p>
-              </div>
+              )}
+              <button type="button" className="button-quiet demo-action mt-4" onClick={showDemo} disabled={loading}>
+                <Play size={15} aria-hidden="true" /> Try the demo · No key needed
+              </button>
+            </section>
+            <TranscriptPreview />
+            <div className="landing-help">
+              <details>
+                <summary>Which videos work?</summary>
+                <p>Use a public YouTube link. For videos without speech, TubeScript shows a timestamped scene log.</p>
+              </details>
+              <details>
+                <summary>Where is my Gemini key saved?</summary>
+                <p>Your key stays in this browser between visits. You can remove it from Settings at any time.</p>
+              </details>
             </div>
           </div>
         ) : (
-          /* Split-Screen Active Workspace */
-          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-            {/* Left Column: Player, Quick-Ask Bar, Ads, Video Info, Speakers */}
-            <div className="space-y-4 lg:sticky lg:top-20 lg:col-span-5">
-              <div className="relative">
-                <YouTubePlayer
-                  ref={playerRef}
-                  videoId={transcript.videoId}
-                  isDemo={transcript.model === "demo"}
-                  duration={transcript.duration}
-                  activeSpeaker={activeSpeaker}
-                  activeWordText={active.wordText}
-                  onTimeUpdate={setCurrentTime}
-                  onPlayStateChange={setIsPlaying}
-                />
-
-                {/* Skipped Sponsor Toast */}
-                {skippedAdToast && (
-                  <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100">
-                    <div className="flex items-center gap-2">
-                      <FastForward className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-                      <span>
-                        Auto-skipped{" "}
-                        <strong>
-                          {skippedAdToast.ad.brand || skippedAdToast.ad.category}
-                        </strong>{" "}
-                        ({formatTimestamp(skippedAdToast.savedSeconds)} saved)
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        bypassedAdIdsRef.current.add(skippedAdToast.ad.id);
-                        playerRef.current?.seekTo(skippedAdToast.ad.start, true);
-                        setSkippedAdToast(null);
-                      }}
-                      className="shrink-0 rounded-md bg-white/10 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-white/20"
-                    >
-                      Watch anyway
+          <div ref={workspaceGridRef} className="workspace-grid" data-compact-player={compactPlayer || undefined} data-search-shortcut={showSearchShortcut || undefined}>
+            <div className="workspace-title flex min-w-0 items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h1 ref={videoHeadingRef} tabIndex={-1} className="font-[family-name:var(--font-display)] text-[22px] leading-tight font-bold tracking-tight outline-none sm:text-[30px]">
+                    {transcript.title}
+                  </h1>
+                  <p className="mt-1 text-sm text-muted">{transcript.channel}{isDemo ? " · Demo" : ""}</p>
+                </div>
+                {!isDemo && (
+                  <div className="flex shrink-0">
+                    <button className="button-plain" type="button" title="Refresh transcript" aria-label="Refresh transcript" disabled={loading}
+                      onClick={() => void runTranscribe({ overrideUrl: transcript.videoId, forceRefresh: true })}>
+                      <RefreshCw size={17} aria-hidden="true" />
                     </button>
+                    <a className="button-plain" href={`https://www.youtube.com/watch?v=${transcript.videoId}`} target="_blank" rel="noreferrer" aria-label="Open on YouTube" title="Open on YouTube">
+                      <ExternalLink size={17} aria-hidden="true" />
+                    </a>
                   </div>
                 )}
-              </div>
+            </div>
+            <section className="workspace-player min-w-0" data-compact={compactPlayer || undefined} aria-label="Video player">
+              <YouTubePlayer
+                key={transcript.videoId}
+                ref={playerRef}
+                videoId={transcript.videoId}
+                title={transcript.title}
+                isDemo={isDemo}
+                duration={transcript.duration}
+                activeSpeaker={activeSpeaker}
+                activeWordId={active.wordId}
+                captionWords={activeCaptionWords}
+                sponsoredSegments={transcript.sponsoredSegments || []}
+                playbackRate={playbackRate}
+                muted={muted}
+                showCaptions={showCaptions}
+                onToggleCaptions={() => setShowCaptions((value) => !value)}
+                onToggleMute={() => setMuted((value) => !value)}
+                onPlaybackRateChange={setPlaybackRate}
+                onExpand={() => window.scrollTo({
+                  top: 0,
+                  behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+                })}
+                onTimeUpdate={setCurrentTime}
+                onPlayStateChange={setIsPlaying}
+              />
 
-              {/* Lower Video Quick-Ask Bar (Ask AI without stopping playback) */}
-              <form
-                onSubmit={handleQuickAskSubmit}
-                className="flex items-center gap-2 rounded-2xl border border-indigo-400/25 bg-[#10141d] p-2 shadow-xl shadow-black/30"
-              >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-300">
-                  <Bot className="h-4 w-4" />
+              {skippedAdToast && (
+                <div role="status" className="skip-notice flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-sm">
+                  <span className="flex items-center gap-2">
+                    <FastForward size={15} aria-hidden="true" className="shrink-0 text-accent" />
+                    Skipped {skippedAdToast.ad.brand || "promotion"} ({skippedAdToast.savedSeconds}s)
+                  </span>
+                  <button type="button" className="button-plain" onClick={() => {
+                    bypassedAdIdsRef.current.add(skippedAdToast.ad.id);
+                    playerRef.current?.seekTo(skippedAdToast.ad.start, true);
+                    setSkippedAdToast(null);
+                  }}>Watch anyway</button>
                 </div>
+              )}
 
-                <input
-                  type="text"
-                  value={quickQuestion}
-                  onChange={(e) => setQuickQuestion(e.target.value)}
-                  placeholder="Ask this video anything (or say 'build this')..."
-                  className="min-w-0 flex-1 bg-transparent px-1 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none sm:text-sm"
-                />
+            </section>
+            <div className="video-options-desktop">
+              {videoOptions}
+              <p className="playback-shortcuts text-xs text-muted">
+                <kbd>Space</kbd> Play / pause <kbd>←</kbd><kbd>→</kbd> Skip 5 seconds
+              </p>
+            </div>
 
-                {transcript.model !== "demo" && (
-                  <button
-                    type="button"
-                    disabled={chatLoading}
-                    onClick={() => {
-                      const q =
-                        quickQuestion.trim() ||
-                        `Inspect the video frames around ${formatTimestamp(currentTime)} and explain what is shown on screen.`;
-                      setQuickQuestion("");
-                      handleSendChat(q, { forceInspectCurrentFrame: true });
-                    }}
-                    title={`Inspect frames at ${formatTimestamp(currentTime)}`}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-40"
-                  >
-                    <Eye className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Frame</span>
+            <div className="reading-panel" data-mode={rightTab}>
+              <div className="reader-controls flex items-center justify-between gap-1 border-b border-line px-2 sm:px-5" data-mode={rightTab}>
+                <div className="flex items-center sm:gap-2" role="group" aria-label="Video workspace">
+                  <button type="button" className="reader-tab" aria-pressed={rightTab === "transcript"} onClick={() => setRightTab("transcript")}>
+                    <FileText size={17} aria-hidden="true" /> {transcript.transcriptMode === "visual" ? "Scene log" : "Transcript"}
                   </button>
+                  <button type="button" className="reader-tab" aria-pressed={rightTab === "chat"} onClick={() => setRightTab("chat")}>
+                    <MessageCircle size={17} aria-hidden="true" /> Ask AI
+                  </button>
+                </div>
+                <div className="reader-actions ml-auto flex items-center gap-1">
+                  {rightTab === "transcript" && (
+                    <button type="button" className="button-plain transcript-search-shortcut" aria-label="Go to transcript search" title="Go to transcript search" onClick={focusTranscriptSearch}>
+                      <Search size={16} aria-hidden="true" />
+                    </button>
+                  )}
+                  <button type="button" onClick={() => videoOptionsRef.current?.showModal()} className="button-plain video-options-mobile" aria-label="Video options" aria-haspopup="dialog" title="Playback, speakers, and sponsor segments">
+                    <SlidersHorizontal size={16} aria-hidden="true" />
+                    <span>Options</span>
+                    {filteredSpeakerId
+                      ? <span className="size-1.5 rounded-full bg-accent" aria-label="Speaker filter active" />
+                      : <ChevronDown size={13} aria-hidden="true" />}
+                  </button>
+                </div>
+              </div>
+
+              <div ref={searchAnchorRef} aria-hidden="true" />
+              <div className="min-h-0 flex-1" key={transcript.videoId}>
+                <div className="h-full" hidden={rightTab !== "transcript"}>
+                  <TranscriptViewer
+                    transcript={transcript}
+                    speakersById={speakersById}
+                    currentTime={currentTime}
+                    isPlaying={isPlaying}
+                    isVisible={rightTab === "transcript"}
+                    activeTurnId={active.turnId}
+                    activeWordId={active.wordId}
+                    filteredSpeakerId={filteredSpeakerId}
+                    autoFollow={autoFollow}
+                    onChangeAutoFollow={setAutoFollow}
+                    onSelectSpeaker={setFilteredSpeakerId}
+                    onSeekToWord={handleSeekToWord}
+                    onSeekToTurn={handleSeekToTurn}
+                    onSeekToTime={handleSeekToTime}
+                    onRenameSpeaker={handleRenameSpeaker}
+                  />
+                </div>
+                {rightTab === "chat" && (
+                  <VideoChatPanel
+                    messages={chatMessages}
+                    loading={chatLoading}
+                    currentTime={currentTime}
+                    isDemo={isDemo}
+                    hasGeminiKey={hasGeminiKey}
+                    onDemoQuestion={handleDemoQuestion}
+                    onOpenSettings={() => setApiKeyModalOpen(true)}
+                    autoControlPlayer={autoControlPlayer}
+                    onToggleAutoControl={() => setAutoControlPlayer((value) => !value)}
+                    onSendMessage={handleSendChat}
+                    onClearChat={() => setChatMessages([])}
+                    onSeekTo={(seconds, autoPlay) => {
+                      setRightTab("transcript");
+                      handleSeekToTime(seconds, autoPlay);
+                    }}
+                    onExecuteAction={executePlayerAction}
+                  />
                 )}
-
-                <button
-                  type="submit"
-                  disabled={chatLoading || !quickQuestion.trim()}
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500 text-white transition hover:bg-indigo-400 disabled:opacity-40"
-                >
-                  {chatLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Send className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              </form>
-
-              {/* Sponsor / Ad Segments Card */}
-              <SponsorSegmentsCard
-                segments={transcript.sponsoredSegments || []}
-                autoSkipAds={autoSkipAds}
-                onToggleAutoSkip={() => setAutoSkipAds((v) => !v)}
-                onSeekTo={(sec) => handleSeekToTime(sec, true)}
-              />
-
-              {/* Video Metadata Card */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#10141d] p-4 shadow-xl shadow-black/30">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h1 className="line-clamp-2 text-sm font-semibold leading-snug text-white sm:text-base">
-                      {transcript.title}
-                    </h1>
-                    <p className="mt-1 text-xs text-zinc-400">
-                      {transcript.channel}
-                    </p>
-                  </div>
-
-                  {transcript.model !== "demo" && (
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          runTranscribe({
-                            overrideUrl: url || transcript.videoId,
-                            forceRefresh: true,
-                          })
-                        }
-                        disabled={loading}
-                        title="Re-transcribe with Gemini (bypass cache)"
-                        className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-40"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${
-                            loading ? "animate-spin" : ""
-                          }`}
-                        />
-                      </button>
-                      <a
-                        href={`https://www.youtube.com/watch?v=${transcript.videoId}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="Open on YouTube"
-                        className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/[0.08] hover:text-white"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    </div>
-                  )}
-                </div>
-
-                <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-                  <span className="rounded-md border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 font-medium text-indigo-200">
-                    {transcript.model === "demo"
-                      ? "Interactive Demo"
-                      : transcript.model}
-                  </span>
-                  {transcript.transcriptMode === "visual" && (
-                    <span className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-200">
-                      Visual Mode
-                    </span>
-                  )}
-                  <span className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono uppercase">
-                    {transcript.language}
-                  </span>
-                  <span className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5">
-                    {transcript.turns.length} turns
-                  </span>
-                  {transcript.cached && (
-                    <span className="rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
-                      Cached
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <SpeakerSidebar
-                speakers={speakersWithRenames}
-                activeSpeakerId={active.speakerId}
-                filteredSpeakerId={filteredSpeakerId}
-                onSelectFilter={setFilteredSpeakerId}
-                onRenameSpeaker={handleRenameSpeaker}
-              />
-            </div>
-
-            {/* Right Column: Tabbed Live Transcript & AI Video Chat */}
-            <div className="lg:col-span-7">
-              <div className="flex h-[calc(100vh-12rem)] min-h-[560px] flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#10141d] shadow-2xl shadow-black/40 lg:h-[calc(100vh-8.5rem)]">
-                {/* Tab Switcher */}
-                <div className="flex items-center justify-between border-b border-white/[0.07] bg-[#0a0d14] px-3 py-2">
-                  <div className="flex items-center gap-1 rounded-xl bg-white/[0.04] p-1">
-                    <button
-                      type="button"
-                      onClick={() => setRightTab("transcript")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                        rightTab === "transcript"
-                          ? "bg-indigo-500 text-white shadow-sm shadow-indigo-500/30"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      <FileText className="h-3.5 w-3.5" />
-                      Transcript
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setRightTab("chat")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                        rightTab === "chat"
-                          ? "bg-indigo-500 text-white shadow-sm shadow-indigo-500/30"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      <Bot className="h-3.5 w-3.5" />
-                      Ask AI
-                      {chatMessages.length > 0 && (
-                        <span
-                          className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
-                            rightTab === "chat"
-                              ? "bg-white/20 text-white"
-                              : "bg-indigo-500/20 text-indigo-300"
-                          }`}
-                        >
-                          {chatMessages.filter((m) => m.role === "assistant").length}
-                        </span>
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="hidden items-center gap-2 text-[11px] text-zinc-500 sm:flex">
-                    <Users className="h-3 w-3" />
-                    <span>{transcript.speakers.length} speakers</span>
-                    {(transcript.sponsoredSegments?.length ?? 0) > 0 && (
-                      <>
-                        <span>·</span>
-                        <span className="text-amber-300/90">
-                          {transcript.sponsoredSegments.length} ad
-                          {transcript.sponsoredSegments.length > 1 ? "s" : ""} flagged
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* Tab Body */}
-                <div className="min-h-0 flex-1">
-                  {rightTab === "transcript" ? (
-                    <TranscriptViewer
-                      transcript={transcript}
-                      speakersById={speakersById}
-                      currentTime={currentTime}
-                      isPlaying={isPlaying}
-                      activeTurnId={active.turnId}
-                      activeWordId={active.wordId}
-                      filteredSpeakerId={filteredSpeakerId}
-                      onClearSpeakerFilter={() => setFilteredSpeakerId(null)}
-                      onSeekToWord={handleSeekToWord}
-                      onSeekToTurn={handleSeekToTurn}
-                      onSeekToTime={(sec) => handleSeekToTime(sec, true)}
-                      onRenameSpeaker={handleRenameSpeaker}
-                    />
-                  ) : (
-                    <VideoChatPanel
-                      messages={chatMessages}
-                      loading={chatLoading}
-                      currentTime={currentTime}
-                      isDemo={transcript.model === "demo"}
-                      autoControlPlayer={autoControlPlayer}
-                      onToggleAutoControl={() =>
-                        setAutoControlPlayer((v) => !v)
-                      }
-                      onSendMessage={handleSendChat}
-                      onClearChat={() => setChatMessages([])}
-                      onSeekTo={handleSeekToTime}
-                      onExecuteAction={executePlayerAction}
-                    />
-                  )}
-                </div>
               </div>
             </div>
+
+            <dialog ref={videoOptionsRef} aria-labelledby="video-options-title"
+              className="video-options-dialog fixed inset-x-0 bottom-0 m-0 mx-auto max-h-[calc(100dvh-24px)] w-full max-w-lg rounded-t-2xl bg-surface p-0 text-ink shadow-xl backdrop:bg-[#161a31]/50"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) videoOptionsRef.current?.close();
+              }}>
+              <button type="button" className="sheet-handle" aria-label="Dismiss video options" onClick={() => videoOptionsRef.current?.close()}
+                onTouchStart={(event) => { sheetDragStart.current = event.touches[0].clientY; }}
+                onTouchEnd={(event) => {
+                  if (sheetDragStart.current !== null && event.changedTouches[0].clientY - sheetDragStart.current > 36) videoOptionsRef.current?.close();
+                  sheetDragStart.current = null;
+                }}>
+                <span aria-hidden="true" />
+              </button>
+              <div className="px-5 pb-5">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h2 id="video-options-title" className="font-[family-name:var(--font-display)] text-2xl font-bold tracking-tight">Video options</h2>
+                  <button type="button" className="button-plain" aria-label="Close video options" onClick={() => videoOptionsRef.current?.close()}>
+                    <X size={20} aria-hidden="true" />
+                  </button>
+                </div>
+                <label className="mb-3 flex min-h-12 cursor-pointer items-center justify-between gap-3 rounded-xl border border-line px-4 text-sm font-bold">
+                  Follow playback
+                  <input type="checkbox" className="switch-input" checked={autoFollow} onChange={(event) => setAutoFollow(event.target.checked)} />
+                </label>
+                <label className="mb-3 flex min-h-12 cursor-pointer items-center justify-between gap-3 rounded-xl border border-line px-4 text-sm font-bold">
+                  Mute video
+                  <input type="checkbox" className="switch-input" checked={muted} onChange={(event) => setMuted(event.target.checked)} />
+                </label>
+                {isDemo && (
+                  <label className="mb-3 flex min-h-12 cursor-pointer items-center justify-between gap-3 rounded-xl border border-line px-4 text-sm font-bold">
+                    Show captions
+                    <input type="checkbox" className="switch-input" checked={showCaptions} onChange={(event) => setShowCaptions(event.target.checked)} />
+                  </label>
+                )}
+                {videoOptions}
+              </div>
+            </dialog>
           </div>
         )}
       </main>
@@ -1032,9 +958,12 @@ export function Workspace() {
         open={apiKeyModalOpen}
         hasEnvKey={hasEnvKey}
         geminiApiKey={geminiApiKey}
+        model={model}
+        models={models}
+        onModelChange={handleModelChange}
         onClose={() => setApiKeyModalOpen(false)}
         onSaveKey={handleSaveKey}
       />
-    </div>
+    </>
   );
 }

@@ -402,39 +402,45 @@ function isTransientUnavailable(err: unknown): boolean {
   );
 }
 
-export function formatGeminiError(err: unknown, model?: string): string {
-  const info = extractRawApiError(err);
-  const detail = info.message || "Unknown Gemini API error";
-  const prefix = info.code ? `(${info.code}${info.status ? ` ${info.status}` : ""}) ` : "";
-
-  if (/API_KEY_INVALID|API key not valid|invalid api key/i.test(detail)) {
-    return `Your Gemini API key appears invalid. Double-check it in Settings (aistudio.google.com/apikey). ${prefix}${detail}`;
-  }
-
-  if (
-    info.code === 503 ||
-    info.status === "UNAVAILABLE" ||
-    /overloaded|high demand|temporarily unavailable/i.test(detail)
+class GeminiRequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status: number
   ) {
-    return `Gemini (${model || "selected model"}) is temporarily overloaded / unavailable. Please retry in a few seconds or switch to another model (e.g. Gemini 3.8 Flash). ${prefix}${detail}`;
+    super(message);
   }
+}
 
-  if (info.code === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(detail)) {
-    return `Gemini API rate limit or quota reached. Wait a moment or switch to a lighter model. ${prefix}${detail}`;
+export function classifyGeminiError(err: unknown): GeminiRequestError {
+  const { code, status, message } = extractRawApiError(err);
+
+  if (code === 401 || /API_KEY_INVALID|API key not valid|invalid api key/i.test(message)) {
+    return new GeminiRequestError("Check your Gemini API key in Settings and try again.", "GEMINI_KEY_INVALID", 400);
   }
-
-  if (
-    (info.code === 404 || info.status === "NOT_FOUND") &&
-    /models?\//i.test(detail)
-  ) {
-    return `Model "${model || "selected"}" is not available on this API key. Choose a different model from the dropdown. ${prefix}${detail}`;
+  if (isTransientUnavailable(err)) {
+    return new GeminiRequestError("Gemini is temporarily unavailable. Try again shortly or choose another model.", "GEMINI_UNAVAILABLE", 503);
   }
-
-  if (/youtube|fileUri|file_uri|video.*(private|unavailable)|cannot access/i.test(detail)) {
-    return `Gemini reported a YouTube video access issue: ${prefix}${detail}`;
+  if (code === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(message)) {
+    return new GeminiRequestError("Your Gemini rate limit or quota was reached. Check your Google AI Studio usage and try again.", "GEMINI_QUOTA", 429);
   }
+  if ((code === 404 || status === "NOT_FOUND") && /models?\//i.test(message)) {
+    return new GeminiRequestError("This model is unavailable for your key. Choose another model in Settings.", "GEMINI_MODEL_UNAVAILABLE", 400);
+  }
+  if (/youtube|fileUri|file_uri|video.*(private|unavailable)|cannot access/i.test(message)) {
+    return new GeminiRequestError("Gemini could not read this video. Check that the link is public and try another video if needed.", "GEMINI_VIDEO_UNAVAILABLE", 422);
+  }
+  if (code === 403 || status === "PERMISSION_DENIED") {
+    return new GeminiRequestError("Check that your Google AI Studio key can access this model.", "GEMINI_ACCESS_DENIED", 403);
+  }
+  return new GeminiRequestError("Gemini could not complete this request. Try again or choose another model.", "GEMINI_ERROR", 502);
+}
 
-  return `${prefix}${detail}`;
+export function geminiErrorResponse(error: unknown, fallback: string) {
+  if (error instanceof GeminiRequestError) {
+    return { message: error.message, code: error.code, status: error.status };
+  }
+  return { message: fallback, code: "REQUEST_FAILED", status: 500 };
 }
 
 /**
@@ -491,12 +497,12 @@ export async function transcribeYouTubeWithGemini(
         await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
         continue;
       }
-      throw new Error(formatGeminiError(err, model));
+      throw classifyGeminiError(err);
     }
   }
 
   if (!rawText) {
-    throw new Error("Gemini returned an empty response for this video.");
+    throw new GeminiRequestError("Gemini returned an empty response. Try a different model.", "GEMINI_EMPTY_RESPONSE", 502);
   }
 
   let parsed: GeminiTranscriptPayload;
@@ -507,16 +513,12 @@ export async function transcribeYouTubeWithGemini(
       .trim();
     parsed = JSON.parse(cleaned) as GeminiTranscriptPayload;
   } catch {
-    throw new Error(
-      "Gemini returned malformed JSON while transcribing. Try refreshing or switching models."
-    );
+    throw new GeminiRequestError("Gemini returned an unreadable transcript. Try again or choose another model.", "GEMINI_INVALID_TRANSCRIPT", 502);
   }
 
   const { turns, speakerMeta } = buildTurnsFromGeminiPayload(parsed);
   if (turns.length === 0) {
-    throw new Error(
-      "Could not extract dialogue or visual scenes from this YouTube video."
-    );
+    throw new GeminiRequestError("Gemini could not find dialogue or visual scenes in this video.", "GEMINI_NO_TRANSCRIPT", 422);
   }
 
   const meta = await metadataPromise;

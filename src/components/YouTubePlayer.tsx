@@ -9,16 +9,18 @@ import {
   useState,
 } from "react";
 import {
+  Maximize2,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
-  Sparkles,
+  AudioLines,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { SPEAKER_THEMES } from "@/lib/speaker-theme";
 import { formatTimestamp } from "@/lib/youtube";
-import type { SpeakerInfo } from "@/types/transcript";
+import type { SpeakerInfo, SponsoredSegment, TranscriptWord } from "@/types/transcript";
 
 declare global {
   interface Window {
@@ -59,6 +61,8 @@ interface YTPlayerInstance {
   getCurrentTime: () => number;
   getDuration: () => number;
   setPlaybackRate: (rate: number) => void;
+  mute: () => void;
+  unMute: () => void;
   destroy: () => void;
 }
 
@@ -72,10 +76,20 @@ export interface YouTubePlayerHandle {
 
 interface YouTubePlayerProps {
   videoId: string;
+  title: string;
   isDemo: boolean;
   duration?: number;
   activeSpeaker?: SpeakerInfo | null;
-  activeWordText?: string | null;
+  activeWordId: string | null;
+  captionWords: TranscriptWord[];
+  playbackRate: number;
+  muted: boolean;
+  showCaptions: boolean;
+  onToggleCaptions: () => void;
+  onToggleMute: () => void;
+  onPlaybackRateChange: (rate: number) => void;
+  sponsoredSegments: SponsoredSegment[];
+  onExpand: () => void;
   onTimeUpdate: (time: number) => void;
   onPlayStateChange: (playing: boolean) => void;
 }
@@ -115,10 +129,20 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
   function YouTubePlayer(
     {
       videoId,
+      title,
       isDemo,
       duration = 0,
       activeSpeaker,
-      activeWordText,
+      activeWordId,
+      captionWords,
+      playbackRate,
+      muted,
+      showCaptions,
+      onToggleCaptions,
+      onToggleMute,
+      onPlaybackRateChange,
+      sponsoredSegments,
+      onExpand,
       onTimeUpdate,
       onPlayStateChange,
     },
@@ -131,14 +155,9 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     const [isPlaying, setIsPlaying] = useState(false);
     const [currentTime, setCurrentTime] = useState(0);
     const [totalDuration, setTotalDuration] = useState(duration);
-    const [playbackRate, setPlaybackRate] = useState(1);
     const [playerReady, setPlayerReady] = useState(isDemo);
 
-    // Demo simulation clock refs
-    const demoTimeRef = useRef(0);
-    const demoPlayingRef = useRef(false);
-    const demoRateRef = useRef(1);
-    const demoLastFrameRef = useRef<number | null>(null);
+    const demoVideoRef = useRef<HTMLVideoElement>(null);
 
     useEffect(() => {
       if (duration > 0) setTotalDuration(duration);
@@ -152,43 +171,24 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       [onTimeUpdate]
     );
 
-    // Demo clock loop
     useEffect(() => {
-      if (!isDemo) return;
-      setPlayerReady(true);
-      demoTimeRef.current = 0;
-      demoPlayingRef.current = false;
-      setIsPlaying(false);
-      onPlayStateChange(false);
-      emitTime(0);
+      if (!isDemo || !isPlaying) return;
+      const video = demoVideoRef.current;
+      if (!video) return;
 
-      let frameId = 0;
-      const tick = (now: number) => {
-        if (demoPlayingRef.current) {
-          if (demoLastFrameRef.current !== null) {
-            const dt =
-              ((now - demoLastFrameRef.current) / 1000) * demoRateRef.current;
-            const maxDur = duration || 34;
-            let next = demoTimeRef.current + dt;
-            if (next >= maxDur) {
-              next = maxDur;
-              demoPlayingRef.current = false;
-              setIsPlaying(false);
-              onPlayStateChange(false);
-            }
-            demoTimeRef.current = next;
-            emitTime(next);
-          }
-          demoLastFrameRef.current = now;
-        } else {
-          demoLastFrameRef.current = null;
-        }
+      let frameId: number;
+      const tick = () => {
+        emitTime(video.currentTime);
         frameId = requestAnimationFrame(tick);
       };
-
       frameId = requestAnimationFrame(tick);
       return () => cancelAnimationFrame(frameId);
-    }, [isDemo, duration, emitTime, onPlayStateChange]);
+    }, [isDemo, isPlaying, emitTime]);
+
+    const updatePlayState = (playing: boolean) => {
+      setIsPlaying(playing);
+      onPlayStateChange(playing);
+    };
 
     // Real YouTube IFrame Player lifecycle
     useEffect(() => {
@@ -286,18 +286,21 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       };
     }, [videoId, isDemo, emitTime, onPlayStateChange]);
 
+    useEffect(() => {
+      if (!playerReady || isDemo) return;
+      if (muted) playerRef.current?.mute();
+      else playerRef.current?.unMute();
+    }, [isDemo, muted, playerReady]);
+
     const seekTo = useCallback(
       (seconds: number, autoPlay = true) => {
         const clamped = Math.max(0, Math.min(seconds, totalDuration || seconds));
         if (isDemo) {
-          demoTimeRef.current = clamped;
-          demoLastFrameRef.current = performance.now();
+          const video = demoVideoRef.current;
+          if (!video) return;
+          video.currentTime = clamped;
           emitTime(clamped);
-          if (autoPlay) {
-            demoPlayingRef.current = true;
-            setIsPlaying(true);
-            onPlayStateChange(true);
-          }
+          if (autoPlay) void video.play().catch(() => undefined);
           return;
         }
 
@@ -307,59 +310,35 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         emitTime(clamped);
         if (autoPlay) p.playVideo();
       },
-      [isDemo, totalDuration, emitTime, onPlayStateChange]
+      [isDemo, totalDuration, emitTime]
     );
-
-    const togglePlay = useCallback(() => {
-      if (isDemo) {
-        const maxDur = totalDuration || 34;
-        if (!demoPlayingRef.current && demoTimeRef.current >= maxDur - 0.1) {
-          demoTimeRef.current = 0;
-          emitTime(0);
-        }
-        demoPlayingRef.current = !demoPlayingRef.current;
-        demoLastFrameRef.current = performance.now();
-        setIsPlaying(demoPlayingRef.current);
-        onPlayStateChange(demoPlayingRef.current);
-        return;
-      }
-
-      const p = playerRef.current;
-      if (!p) return;
-      if (isPlaying) p.pauseVideo();
-      else p.playVideo();
-    }, [isDemo, isPlaying, totalDuration, emitTime, onPlayStateChange]);
 
     const play = useCallback(() => {
       if (isDemo) {
-        const maxDur = totalDuration || 34;
-        if (demoTimeRef.current >= maxDur - 0.1) {
-          demoTimeRef.current = 0;
-          emitTime(0);
-        }
-        demoPlayingRef.current = true;
-        demoLastFrameRef.current = performance.now();
-        setIsPlaying(true);
-        onPlayStateChange(true);
+        const video = demoVideoRef.current;
+        if (video) void video.play().catch(() => undefined);
         return;
       }
-      playerRef.current?.playVideo?.();
-    }, [isDemo, totalDuration, emitTime, onPlayStateChange]);
+      playerRef.current?.playVideo();
+    }, [isDemo]);
 
     const pause = useCallback(() => {
       if (isDemo) {
-        demoPlayingRef.current = false;
-        setIsPlaying(false);
-        onPlayStateChange(false);
+        demoVideoRef.current?.pause();
         return;
       }
-      playerRef.current?.pauseVideo?.();
-    }, [isDemo, onPlayStateChange]);
+      playerRef.current?.pauseVideo();
+    }, [isDemo]);
+
+    const togglePlay = useCallback(() => {
+      if (isPlaying) pause();
+      else play();
+    }, [isPlaying, pause, play]);
 
     const skip = useCallback(
       (deltaSeconds: number) => {
         const base = isDemo
-          ? demoTimeRef.current
+          ? demoVideoRef.current?.currentTime ?? currentTime
           : playerRef.current?.getCurrentTime?.() ?? currentTime;
         seekTo(base + deltaSeconds, isPlaying);
       },
@@ -368,14 +347,14 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     const handleRateChange = useCallback(
       (rate: number) => {
-        setPlaybackRate(rate);
+        onPlaybackRateChange(rate);
         if (isDemo) {
-          demoRateRef.current = rate;
+          if (demoVideoRef.current) demoVideoRef.current.playbackRate = rate;
           return;
         }
         playerRef.current?.setPlaybackRate?.(rate);
       },
-      [isDemo]
+      [isDemo, onPlaybackRateChange]
     );
 
     useImperativeHandle(
@@ -387,185 +366,164 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     const activeTheme = activeSpeaker
       ? SPEAKER_THEMES[activeSpeaker.colorKey]
       : null;
-    const progressPct =
-      totalDuration > 0 ? Math.min(100, (currentTime / totalDuration) * 100) : 0;
+    const percentageAt = (seconds: number) => totalDuration > 0
+      ? Math.min(100, Math.max(0, seconds / totalDuration * 100))
+      : 0;
+    const progressPct = percentageAt(currentTime);
+    const sponsorLayers = sponsoredSegments.map(({ start, end }) => {
+      const first = percentageAt(start);
+      const last = percentageAt(end);
+      return `linear-gradient(to right, transparent ${first}%, #bb741f ${first}% ${last}%, transparent ${last}%)`;
+    });
+
+    const nextSponsor = sponsoredSegments.find((segment) => segment.end > currentTime + 0.1);
+    const caption = captionWords.length ? captionWords.map((word) => word.text).join(" ") : "Playback";
 
     return (
-      <div className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#10141d] shadow-2xl shadow-black/40">
-        <div className="relative aspect-video w-full bg-black">
+      <div className="player-card overflow-hidden rounded-[16px] border border-line bg-surface">
+        <div className={`player-stage relative aspect-video w-full bg-black ${isDemo ? "demo-frame" : ""}`}>
           {isDemo ? (
-            <div className="relative flex h-full w-full flex-col items-center justify-center overflow-hidden bg-gradient-to-br from-[#0e1424] via-[#101521] to-[#0a0f18] p-6 text-center">
-              <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_30%_20%,rgba(99,102,241,0.18),transparent_55%),radial-gradient(circle_at_75%_80%,rgba(16,185,129,0.15),transparent_50%)]" />
-
-              <div className="relative z-10 flex flex-col items-center gap-4">
-                <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.05] px-3 py-1 text-xs font-medium text-zinc-300">
-                  <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                  Interactive Synced Demo
-                </div>
-
-                <div className="flex min-h-[76px] flex-col items-center justify-center gap-2">
-                  {activeSpeaker ? (
-                    <span
-                      className={`inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold ${activeTheme?.badgeBg} ${activeTheme?.badgeText}`}
-                    >
-                      <span
-                        className={`h-2 w-2 rounded-full ${activeTheme?.dot} ${
-                          isPlaying ? "animate-pulse" : ""
-                        }`}
-                      />
-                      {activeSpeaker.label}
-                    </span>
-                  ) : (
-                    <span className="text-xs text-zinc-400">
-                      Press Play to watch speakers &amp; words pop out live
-                    </span>
-                  )}
-
-                  <div className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
-                    {activeWordText ? (
-                      <span
-                        key={activeWordText + Math.floor(currentTime * 10)}
-                        className={`word-active-pop rounded-lg px-3 py-0.5 ${activeTheme?.wordPopBg} ${activeTheme?.wordPopText} ${activeTheme?.wordPopShadow}`}
-                      >
-                        {activeWordText}
+            <div className="demo-stage">
+              <video
+                ref={demoVideoRef}
+                src="/interview-demo.mp4"
+                poster="/interview-demo.jpg"
+                preload="metadata"
+                muted={muted}
+                playsInline
+                aria-label="Interview questions demo"
+                className="absolute inset-0 h-full w-full object-cover"
+                onPlay={() => updatePlayState(true)}
+                onPause={() => updatePlayState(false)}
+                onEnded={() => updatePlayState(false)}
+                onTimeUpdate={(event) => emitTime(event.currentTarget.currentTime)}
+                onLoadedMetadata={(event) => setTotalDuration(event.currentTarget.duration)}
+              />
+              <span className="demo-badge absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-xs font-semibold text-white sm:top-4 sm:left-4">
+                <AudioLines size={14} aria-hidden="true" /> Demo video
+              </span>
+              <div className="demo-caption relative flex min-w-0 flex-col items-center gap-2 text-center">
+                {activeSpeaker && showCaptions && (
+                  <span className="rounded-md bg-black/75 px-2 py-1 text-sm font-bold text-white">{activeSpeaker.label}</span>
+                )}
+                {captionWords.length && showCaptions ? (
+                  <p className="max-w-[32ch] rounded-xl bg-black/85 px-3 py-1 text-[clamp(1.05rem,2.1vw,1.8rem)] leading-snug font-bold wrap-anywhere">
+                    {captionWords.map((word) => (
+                      <span key={word.id}>
+                        <span className={word.id === activeWordId ? "rounded bg-[#c4b4ff] px-0.5 text-[#24204c]" : ""}>{word.text}</span>{" "}
                       </span>
-                    ) : (
-                      <span className="text-zinc-500">Ready to play</span>
-                    )}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  className="mt-1 inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg transition hover:scale-[1.03] hover:bg-zinc-100 active:scale-[0.98]"
-                >
-                  {isPlaying ? (
-                    <>
-                      <Pause className="h-4 w-4 fill-current" /> Pause Demo
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-4 w-4 fill-current" /> Play Demo
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <div className="absolute inset-x-5 bottom-4 z-10">
-                <div
-                  role="slider"
-                  aria-label="Seek demo timeline"
-                  aria-valuemin={0}
-                  aria-valuemax={totalDuration || 34}
-                  aria-valuenow={currentTime}
-                  tabIndex={0}
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pct = Math.max(
-                      0,
-                      Math.min(1, (e.clientX - rect.left) / rect.width)
-                    );
-                    seekTo(pct * (totalDuration || 34), isPlaying);
-                  }}
-                  className="relative h-2 w-full cursor-pointer rounded-full bg-white/15"
-                >
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-indigo-400 to-emerald-400 transition-[width] duration-75"
-                    style={{ width: `${progressPct}%` }}
-                  />
-                </div>
+                    ))}
+                  </p>
+                ) : !isPlaying ? (
+                  <button type="button" onClick={togglePlay} className="inline-flex min-h-11 items-center gap-2 rounded-full bg-white px-4 py-2.5 text-sm font-bold text-ink hover:bg-accent-soft">
+                    {isPlaying ? <Pause size={17} fill="currentColor" aria-hidden="true" /> : <Play size={16} fill="currentColor" aria-hidden="true" />}
+                    {isPlaying ? "Pause demo" : "Play demo"}
+                  </button>
+                ) : null}
               </div>
             </div>
           ) : (
             <>
               <div ref={containerRef} className="h-full w-full" />
               {!playerReady && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60 text-xs text-zinc-400">
-                  Loading YouTube Player...
+                <div className="pointer-events-none absolute inset-0 grid place-items-center text-sm text-zinc-300">
+                  Loading YouTube player…
                 </div>
               )}
             </>
           )}
         </div>
 
-        {/* Transport & Live Speaker Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0c1018] px-4 py-3">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => skip(-5)}
-              disabled={!playerReady}
-              title="Back 5 seconds (←)"
-              className="rounded-lg p-2 text-zinc-400 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </button>
+        <div className="compact-status">
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-bold">{title}</p>
+            {showCaptions && captionWords.length > 0 && (
+              <p className="compact-caption" title={caption}>
+                {activeSpeaker && <strong>{activeSpeaker.label} </strong>}{caption}
+              </p>
+            )}
+          </div>
+          <span className="shrink-0 font-mono text-xs font-medium">
+            {formatTimestamp(currentTime)}{totalDuration > 0 && ` / ${formatTimestamp(totalDuration)}`}
+          </span>
+        </div>
 
-            <button
-              type="button"
-              onClick={togglePlay}
-              disabled={!playerReady}
-              title={isPlaying ? "Pause (Space)" : "Play (Space)"}
-              className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-500 text-white shadow-md shadow-indigo-500/25 transition hover:bg-indigo-400 disabled:opacity-40"
-            >
-              {isPlaying ? (
-                <Pause className="h-4 w-4 fill-current" />
-              ) : (
-                <Play className="ml-0.5 h-4 w-4 fill-current" />
-              )}
-            </button>
 
-            <button
-              type="button"
-              onClick={() => skip(5)}
-              disabled={!playerReady}
-              title="Forward 5 seconds (→)"
-              className="rounded-lg p-2 text-zinc-400 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
-            >
-              <RotateCw className="h-4 w-4" />
+        <div className="player-timeline">
+          <input
+            type="range"
+            aria-label="Playback position"
+            aria-valuetext={formatTimestamp(currentTime)}
+            min={0}
+            max={totalDuration || 1}
+            step={0.1}
+            value={currentTime}
+            disabled={!playerReady}
+            onChange={(event) => seekTo(Number(event.target.value), isPlaying)}
+            style={{
+              backgroundImage: [
+                ...sponsorLayers,
+                `linear-gradient(to right, #4a3ab9 ${progressPct}%, #dce0eb ${progressPct}%)`,
+              ].join(", "),
+            }}
+          />
+          {sponsoredSegments.length > 0 && (
+            <button type="button" className="timeline-sponsor" disabled={!nextSponsor}
+              aria-label="Skip past the next sponsor segment" title="Skip past the next sponsor segment"
+              onClick={() => {
+                if (nextSponsor) seekTo(nextSponsor.end + 0.12, isPlaying);
+              }}>
+              <span aria-hidden="true" /> Sponsor
             </button>
+          )}
+        </div>
 
-            <div className="ml-2 font-mono text-xs text-zinc-400">
-              <span className="text-zinc-100">{formatTimestamp(currentTime)}</span>
-              {totalDuration > 0 && (
-                <>
-                  <span className="mx-1 text-zinc-600">/</span>
-                  <span>{formatTimestamp(totalDuration)}</span>
-                </>
-              )}
-            </div>
+        <div className="player-controls flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1.5 sm:px-3">
+          <div className="flex items-center">
+            <button type="button" onClick={() => skip(-5)} disabled={!playerReady} title="Back 5 seconds (←)"
+              aria-label="Back 5 seconds" className="button-plain seek-button">
+              <RotateCcw size={15} aria-hidden="true" /> <span className="font-mono text-xs">−5<span className="compact-seconds">s</span></span>
+            </button>
+            <button type="button" onClick={togglePlay} disabled={!playerReady} aria-label={isPlaying ? "Pause" : "Play"}
+              title={isPlaying ? "Pause (Space)" : "Play (Space)"} className="button-quiet">
+              {isPlaying ? <Pause size={17} fill="currentColor" aria-hidden="true" /> : <Play size={17} fill="currentColor" aria-hidden="true" />}
+            </button>
+            <button type="button" onClick={() => skip(5)} disabled={!playerReady} title="Forward 5 seconds (→)"
+              aria-label="Forward 5 seconds" className="button-plain seek-button seek-forward">
+              <RotateCw size={15} aria-hidden="true" /> <span className="font-mono text-xs">+5<span className="compact-seconds">s</span></span>
+            </button>
+            <span className="ml-1.5 whitespace-nowrap font-mono text-xs font-medium text-muted player-clock">
+              <span className="text-ink">{formatTimestamp(currentTime)}</span>
+              {totalDuration > 0 && <span className="player-duration"> / {formatTimestamp(totalDuration)}</span>}
+            </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            {activeSpeaker && activeTheme && (
-              <div
-                className={`inline-flex items-center gap-2 rounded-full border border-white/[0.08] px-2.5 py-1 text-xs font-medium ${activeTheme.badgeBg} ${activeTheme.badgeText}`}
-              >
-                <Volume2 className="h-3.5 w-3.5" />
-                <span className="max-w-[140px] truncate">
-                  {activeSpeaker.label}
-                </span>
-              </div>
+          <div className="player-speed ml-auto flex min-w-0 items-center gap-2">
+            {activeSpeaker && activeTheme && !isDemo && (
+              <span className={`flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold ${activeTheme.badgeBg} ${activeTheme.badgeText}`}>
+                <Volume2 className="size-3.5 shrink-0" aria-hidden="true" />
+                <span className="max-w-28 truncate">{activeSpeaker.label}</span>
+              </span>
             )}
 
-            <div className="flex items-center rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5">
-              {PLAYBACK_RATES.map((rate) => (
-                <button
-                  key={rate}
-                  type="button"
-                  onClick={() => handleRateChange(rate)}
-                  className={`rounded-md px-1.5 py-1 font-mono text-[11px] transition ${
-                    playbackRate === rate
-                      ? "bg-white/15 font-semibold text-white"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  {rate}x
-                </button>
-              ))}
-            </div>
+            {isDemo && (
+              <button type="button" className="button-plain player-captions" aria-label="Show captions" aria-pressed={showCaptions}
+                title={showCaptions ? "Hide captions" : "Show captions"} onClick={onToggleCaptions}>
+                <span className="font-mono text-xs font-bold" aria-hidden="true">CC</span>
+              </button>
+            )}
+            <button type="button" className="button-plain player-mute" aria-label={muted ? "Unmute video" : "Mute video"}
+              title={muted ? "Unmute video" : "Mute video"} onClick={onToggleMute}>
+              {muted ? <VolumeX size={17} aria-hidden="true" /> : <Volume2 size={17} aria-hidden="true" />}
+            </button>
+            <select aria-label="Playback speed" value={playbackRate} onChange={(event) => handleRateChange(Number(event.target.value))}
+              disabled={!playerReady} className="min-h-10 shrink-0 rounded-lg bg-canvas px-2 text-sm font-bold text-muted">
+              {PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}×</option>)}
+            </select>
           </div>
+          <button type="button" className="button-plain expand-player" aria-label="Expand video" title="Expand video" onClick={onExpand}>
+            <Maximize2 size={14} aria-hidden="true" /> Video
+          </button>
         </div>
       </div>
     );

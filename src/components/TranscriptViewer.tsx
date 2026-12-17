@@ -1,18 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
-  ArrowDown,
-  Check,
-  Copy,
-  Download,
-  Eye,
-  Lock,
-  LockOpen,
-  Search,
-  ShieldAlert,
-  SkipForward,
-  X,
+  ArrowDown, Check, ChevronDown, Download, Eye, Pencil, Play, Search, SkipForward, X,
 } from "lucide-react";
 import { getSpeakerInitials, SPEAKER_THEMES } from "@/lib/speaker-theme";
 import { formatTimestamp } from "@/lib/youtube";
@@ -29,10 +20,13 @@ interface TranscriptViewerProps {
   speakersById: Record<string, SpeakerInfo>;
   currentTime: number;
   isPlaying: boolean;
+  isVisible: boolean;
   activeTurnId: string | null;
   activeWordId: string | null;
   filteredSpeakerId: string | null;
-  onClearSpeakerFilter: () => void;
+  autoFollow: boolean;
+  onChangeAutoFollow: (follow: boolean) => void;
+  onSelectSpeaker: (id: string | null) => void;
   onSeekToWord: (word: TranscriptWord) => void;
   onSeekToTurn: (turn: TranscriptTurn) => void;
   onSeekToTime: (seconds: number) => void;
@@ -53,15 +47,29 @@ function findOverlappingAd(
   return null;
 }
 
+function getReadingTop(container: HTMLDivElement, isMobile: boolean) {
+  if (!isMobile) return container.getBoundingClientRect().top;
+  const player = document.querySelector(".player-card")?.getBoundingClientRect();
+  const toolbar = container.previousElementSibling?.getBoundingClientRect();
+  const tabs = container.closest(".reading-panel")?.querySelector(".reader-controls")?.getBoundingClientRect();
+  const tabsBottom = tabs && tabs.top < window.innerHeight * 0.4 ? tabs.bottom : 0;
+  const playerBottom = player && player.top < 150 ? player.bottom : 0;
+  const toolbarBottom = toolbar && toolbar.top < window.innerHeight * 0.4 ? toolbar.bottom : 0;
+  return Math.max(playerBottom, toolbarBottom, tabsBottom, 0);
+}
+
 export function TranscriptViewer({
   transcript,
   speakersById,
   currentTime,
   isPlaying,
+  isVisible,
   activeTurnId,
   activeWordId,
   filteredSpeakerId,
-  onClearSpeakerFilter,
+  autoFollow,
+  onChangeAutoFollow,
+  onSelectSpeaker,
   onSeekToWord,
   onSeekToTurn,
   onSeekToTime,
@@ -70,9 +78,9 @@ export function TranscriptViewer({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const turnRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastProgrammaticScrollRef = useRef(0);
+  const exportRef = useRef<HTMLDetailsElement>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
-  const [autoFollow, setAutoFollow] = useState(true);
   const [userScrolledAway, setUserScrolledAway] = useState(false);
   const [copied, setCopied] = useState(false);
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
@@ -94,74 +102,67 @@ export function TranscriptViewer({
     });
   }, [transcript.turns, filteredSpeakerId, normalizedQuery]);
 
-  const matchCount = useMemo(() => {
-    if (!normalizedQuery) return 0;
-    let count = 0;
-    for (const turn of visibleTurns) {
-      for (const word of turn.words) {
-        if (word.text.toLowerCase().includes(normalizedQuery)) count++;
-      }
-    }
-    return count;
-  }, [visibleTurns, normalizedQuery]);
-
-  // Smooth auto-scroll to active speaker turn while playing
-  useEffect(() => {
-    if (!autoFollow || !activeTurnId || userScrolledAway) return;
+  const moveToActiveTurn = useCallback((force = false) => {
     const container = scrollRef.current;
-    const turnEl = turnRefs.current.get(activeTurnId);
-    if (!container || !turnEl) return;
+    const turn = activeTurnId ? turnRefs.current.get(activeTurnId) : null;
+    if (!container?.clientHeight || !turn) return;
 
-    const containerRect = container.getBoundingClientRect();
-    const elRect = turnEl.getBoundingClientRect();
-    const isComfortable =
-      elRect.top >= containerRect.top + 48 &&
-      elRect.bottom <= containerRect.bottom - 48;
+    const turnBox = turn.getBoundingClientRect();
+    const isMobile = window.matchMedia("(max-width: 639px)").matches;
+    const containerBox = container.getBoundingClientRect();
+    const visibleTop = getReadingTop(container, isMobile);
+    const visibleBottom = isMobile ? window.innerHeight : containerBox.bottom;
+    if (!force && turnBox.top >= visibleTop + 8 && turnBox.bottom <= visibleBottom - 16) return;
 
-    if (!isComfortable) {
-      lastProgrammaticScrollRef.current = Date.now();
-      container.scrollTo({
-        top: Math.max(0, turnEl.offsetTop - container.clientHeight * 0.3),
-        behavior: "smooth",
-      });
-    }
-  }, [activeTurnId, autoFollow, userScrolledAway]);
+    const behavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth";
+    lastProgrammaticScrollRef.current = Date.now();
+    const offset = turnBox.top - visibleTop - 16;
+    if (isMobile) window.scrollBy({ top: offset, behavior });
+    else container.scrollBy({ top: offset, behavior });
+  }, [activeTurnId]);
 
-  const handleScroll = () => {
-    if (Date.now() - lastProgrammaticScrollRef.current < 500) return;
-    if (isPlaying && autoFollow && activeTurnId) {
-      const container = scrollRef.current;
-      const turnEl = turnRefs.current.get(activeTurnId);
-      if (container && turnEl) {
-        const containerRect = container.getBoundingClientRect();
-        const elRect = turnEl.getBoundingClientRect();
-        if (
-          elRect.bottom < containerRect.top ||
-          elRect.top > containerRect.bottom
-        ) {
-          setUserScrolledAway(true);
-        }
-      }
-    }
-  };
+  useEffect(() => {
+    if (isVisible) setUserScrolledAway(false);
+  }, [isVisible]);
+
+  useEffect(() => {
+    if (isVisible && autoFollow && isPlaying && !userScrolledAway && !normalizedQuery) moveToActiveTurn();
+  }, [autoFollow, isPlaying, isVisible, normalizedQuery, userScrolledAway, moveToActiveTurn]);
+
+  const handleScroll = useCallback(() => {
+    if (Date.now() - lastProgrammaticScrollRef.current < 600) return;
+    if (!isPlaying || !autoFollow || !activeTurnId) return;
+
+    const container = scrollRef.current;
+    const turn = turnRefs.current.get(activeTurnId);
+    if (!container?.clientHeight || !turn) return;
+    const bounds = container.getBoundingClientRect();
+    const turnBounds = turn.getBoundingClientRect();
+    const isMobile = window.matchMedia("(max-width: 639px)").matches;
+    const top = getReadingTop(container, isMobile);
+    const bottom = isMobile ? window.innerHeight : bounds.bottom;
+    const hiddenHeight = Math.max(0, top - turnBounds.top) + Math.max(0, turnBounds.bottom - bottom);
+    if (hiddenHeight > Math.min(42, turnBounds.height / 2)) setUserScrolledAway(true);
+  }, [activeTurnId, autoFollow, isPlaying]);
+
+  useEffect(() => {
+    if (!isPlaying || !autoFollow) return;
+    const onPageScroll = () => {
+      if (window.matchMedia("(max-width: 639px)").matches) handleScroll();
+    };
+    window.addEventListener("scroll", onPageScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onPageScroll);
+  }, [autoFollow, handleScroll, isPlaying]);
 
   const jumpToLive = () => {
     setUserScrolledAway(false);
-    setAutoFollow(true);
-    if (!activeTurnId) return;
-    const container = scrollRef.current;
-    const turnEl = turnRefs.current.get(activeTurnId);
-    if (container && turnEl) {
-      lastProgrammaticScrollRef.current = Date.now();
-      container.scrollTo({
-        top: Math.max(0, turnEl.offsetTop - container.clientHeight * 0.28),
-        behavior: "smooth",
-      });
-    }
+    onChangeAutoFollow(true);
+    moveToActiveTurn(true);
   };
 
   const buildMarkdown = () => {
-    const header = `# ${transcript.title}\nChannel: ${transcript.channel}\nURL: https://www.youtube.com/watch?v=${transcript.videoId}\n\n`;
+    const source = transcript.model === "demo" ? "TubeScript demo" : `https://www.youtube.com/watch?v=${transcript.videoId}`;
+    const header = `# ${transcript.title}\nChannel: ${transcript.channel}\nSource: ${source}\n\n`;
     const body = transcript.turns
       .map((turn) => {
         const speaker = speakersById[turn.speakerId]?.label || turn.speakerId;
@@ -209,353 +210,204 @@ export function TranscriptViewer({
     setEditingTurnId(null);
   };
 
+  const closeExport = () => {
+    const menu = exportRef.current;
+    if (!menu) return;
+    menu.open = false;
+    menu.querySelector("summary")?.focus();
+  };
+
   return (
-    <div className="relative flex h-full flex-col overflow-hidden">
-      {/* Visual Mode Notice (for silent / no-voice videos) */}
+    <section className="relative flex h-full flex-col" aria-label="Video transcript">
       {transcript.transcriptMode === "visual" && (
-        <div className="flex items-center gap-2 border-b border-emerald-500/20 bg-emerald-500/[0.07] px-4 py-2 text-xs text-emerald-200">
-          <Eye className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          <span>
-            No spoken voice detected — showing Gemini&apos;s chronological{" "}
-            <strong>Visual Scene Log</strong>. Use AI Chat to inspect any frame
-            in high resolution!
-          </span>
-        </div>
+        <p className="flex items-center gap-2 border-b border-line px-4 py-2.5 text-sm text-muted">
+          <Eye size={16} className="shrink-0 text-accent" aria-hidden="true" />
+          This video has no speech. Read the scene descriptions below.
+        </p>
       )}
 
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0c1018]/90 px-4 py-3 backdrop-blur">
-        <div className="relative min-w-[200px] flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search conversation..."
-            className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] py-1.5 pr-16 pl-8 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-400/50 focus:bg-white/[0.05]"
-          />
-          {searchQuery && (
-            <div className="absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-1.5">
-              <span className="font-mono text-[10px] text-amber-300">
-                {matchCount}
-              </span>
-              <button
-                type="button"
-                onClick={() => setSearchQuery("")}
-                className="rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {filteredSpeakerId && speakersById[filteredSpeakerId] && (
-            <button
-              type="button"
-              onClick={onClearSpeakerFilter}
-              className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-2.5 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25"
-            >
-              <span>{speakersById[filteredSpeakerId].label}</span>
-              <X className="h-3 w-3" />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              const next = !autoFollow;
-              setAutoFollow(next);
-              if (next) setUserScrolledAway(false);
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-              autoFollow
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            {autoFollow ? (
-              <Lock className="h-3 w-3" />
-            ) : (
-              <LockOpen className="h-3 w-3" />
-            )}
-            <span className="hidden sm:inline">Auto-scroll</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleCopy}
-            title="Copy transcript as Markdown"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.07] hover:text-white"
-          >
-            {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
-                <span className="hidden sm:inline">Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Copy</span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleDownload("md")}
-            title="Download Markdown"
-            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.07] hover:text-white"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">.md</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleDownload("json")}
-            title="Download JSON with timestamps"
-            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.07] hover:text-white"
-          >
-            <span className="font-mono text-[11px]">.json</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Conversation Turns */}
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="transcript-scroll flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-5"
-      >
-        {visibleTurns.length === 0 ? (
-          <div className="flex h-48 flex-col items-center justify-center text-center text-sm text-zinc-500">
-            <p>No matching lines found.</p>
-            {(searchQuery || filteredSpeakerId) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery("");
-                  onClearSpeakerFilter();
-                }}
-                className="mt-2 text-xs font-medium text-indigo-400 hover:text-indigo-300"
-              >
-                Clear filters
+      <div className="transcript-tools">
+        <div className="transcript-search">
+          <div className="relative min-w-0 flex-1">
+            <Search size={16} aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted" />
+            <input type="search" aria-label="Search transcript" value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search"
+              className="w-full rounded-lg border border-line bg-canvas py-2.5 pr-8 pl-9 text-base placeholder:text-muted focus:border-accent"
+            />
+            {searchQuery && (
+              <button type="button" aria-label="Clear search" onClick={() => setSearchQuery("")}
+                className="absolute inset-y-0 right-0 grid w-9 place-items-center rounded-lg text-muted hover:text-ink">
+                <X size={15} aria-hidden="true" />
               </button>
             )}
           </div>
-        ) : (
-          visibleTurns.map((turn) => {
-            const speaker = speakersById[turn.speakerId] || {
-              id: turn.speakerId,
-              label: "Speaker",
-              colorKey: "indigo" as const,
-              wordCount: turn.words.length,
-              speakingTime: turn.end - turn.start,
-            };
-            const theme = SPEAKER_THEMES[speaker.colorKey];
-            const isActiveTurn = turn.id === activeTurnId;
-            const adSegment = findOverlappingAd(
-              turn,
-              transcript.sponsoredSegments || []
-            );
+          {transcript.transcriptMode !== "visual" && (
+            <label className="speaker-select relative min-w-0">
+              <select aria-label="Filter by speaker" value={filteredSpeakerId ?? ""}
+                onChange={(event) => onSelectSpeaker(event.target.value || null)}
+                className="min-h-11 max-w-[136px] appearance-none truncate rounded-md border border-line pr-7 pl-2.5 text-[13px] font-semibold text-muted">
+                <option value="">All speakers</option>
+                {Object.values(speakersById).map((speaker) => (
+                  <option value={speaker.id} key={speaker.id}>{speaker.label}</option>
+                ))}
+              </select>
+              <ChevronDown size={14} aria-hidden="true" className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-muted" />
+            </label>
+          )}
+        </div>
 
-            return (
-              <div
-                key={turn.id}
-                ref={(el) => {
-                  if (el) turnRefs.current.set(turn.id, el);
-                  else turnRefs.current.delete(turn.id);
-                }}
-                className={`group relative rounded-2xl border p-4 transition-all duration-200 ${
-                  isActiveTurn
-                    ? `${theme.activeCardBg} ${theme.activeCardBorder} shadow-lg shadow-black/25`
-                    : adSegment
-                      ? "border-amber-500/20 bg-amber-500/[0.03] opacity-75 hover:opacity-100"
-                      : "border-white/[0.05] bg-white/[0.02] hover:border-white/[0.1] hover:bg-white/[0.035]"
-                }`}
-              >
-                {/* Glowing Left Rail */}
-                <div
-                  className={`absolute top-3 bottom-3 left-0 w-1 rounded-r-full transition-all duration-200 ${
-                    isActiveTurn ? `${theme.activeBar} opacity-100` : "opacity-0"
-                  }`}
-                />
+        <label className="transcript-follow ml-auto flex min-h-11 cursor-pointer items-center gap-2 rounded-md px-1 text-[13px] font-semibold text-muted">
+          <input type="checkbox" className="switch-input" checked={autoFollow} aria-label="Follow playback" onChange={(event) => {
+            onChangeAutoFollow(event.target.checked);
+            if (event.target.checked) setUserScrolledAway(false);
+          }} />
+          <span className="follow-label">Follow<span className="follow-playback-word"> playback</span></span>
+        </label>
 
-                {/* Speaker Header */}
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ring-1 transition ${
-                        theme.avatarBg
-                      } ${theme.avatarText} ${
-                        isActiveTurn
-                          ? `${theme.avatarRing} scale-105 ring-2`
-                          : "ring-white/10"
-                      }`}
-                    >
-                      {getSpeakerInitials(speaker.label)}
-                    </div>
+        <details className="relative shrink-0" ref={exportRef}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && event.currentTarget.open) closeExport();
+          }}
+        >
+          <summary className="button-plain" aria-label="Export transcript">
+            {copied ? <Check size={16} aria-hidden="true" /> : <Download size={16} aria-hidden="true" />}
+            <span className="">{copied ? "Copied" : "Export"}</span>
+          </summary>
+          <div className="export-popover">
+            <button type="button" onClick={() => { void handleCopy(); closeExport(); }}>Copy transcript</button>
+            <button type="button" onClick={() => { handleDownload("md"); closeExport(); }}>Download Markdown</button>
+            <button type="button" onClick={() => { handleDownload("json"); closeExport(); }}>Download timed JSON</button>
+          </div>
+        </details>
 
-                    {editingTurnId === turn.id ? (
-                      <input
-                        type="text"
-                        autoFocus
-                        value={editingDraft}
-                        onChange={(e) => setEditingDraft(e.target.value)}
-                        onBlur={() => commitInlineRename(speaker.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") commitInlineRename(speaker.id);
-                          if (e.key === "Escape") setEditingTurnId(null);
-                        }}
-                        className="rounded-md border border-indigo-400/50 bg-zinc-900 px-2 py-0.5 text-xs font-semibold text-white outline-none"
-                      />
-                    ) : (
-                      <button
-                        type="button"
-                        onDoubleClick={() => {
-                          setEditingTurnId(turn.id);
-                          setEditingDraft(speaker.label);
-                        }}
-                        title="Double-click to rename speaker"
-                        className={`text-left text-xs font-semibold tracking-wide transition hover:underline ${
-                          isActiveTurn ? theme.badgeText : "text-zinc-300"
-                        }`}
-                      >
-                        {speaker.label}
-                      </button>
-                    )}
-
-                    {speaker.role && (
-                      <span className="hidden rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-zinc-500 sm:inline">
-                        {speaker.role}
-                      </span>
-                    )}
-
-                    {adSegment && (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-                        <ShieldAlert className="h-2.5 w-2.5" />
-                        {adSegment.brand ? `Ad · ${adSegment.brand}` : "Sponsored / Ad"}
-                      </span>
-                    )}
-
-                    {isActiveTurn && (
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${theme.badgeBg} ${theme.badgeText}`}
-                      >
-                        <span className="flex h-2.5 items-end gap-[2px]">
-                          <span
-                            className={`w-[2px] rounded-full ${theme.dot} ${
-                              isPlaying ? "eq-bar-1 h-full" : "h-1.5"
-                            }`}
-                          />
-                          <span
-                            className={`w-[2px] rounded-full ${theme.dot} ${
-                              isPlaying ? "eq-bar-2 h-full" : "h-2"
-                            }`}
-                          />
-                          <span
-                            className={`w-[2px] rounded-full ${theme.dot} ${
-                              isPlaying ? "eq-bar-3 h-full" : "h-1"
-                            }`}
-                          />
-                        </span>
-                        {isPlaying ? "Speaking" : "Active"}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {adSegment && (
-                      <button
-                        type="button"
-                        onClick={() => onSeekToTime(adSegment.end + 0.1)}
-                        title={`Skip past ad to ${formatTimestamp(adSegment.end)}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-500/20"
-                      >
-                        Skip ad <SkipForward className="h-2.5 w-2.5" />
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => onSeekToTurn(turn)}
-                      title="Jump to this turn"
-                      className="rounded-md px-2 py-0.5 font-mono text-[11px] text-zinc-500 transition hover:bg-white/[0.08] hover:text-zinc-200"
-                    >
-                      {formatTimestamp(turn.start)}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Words Paragraph with Pop-Out Highlighting */}
-                <p className="text-[15px] leading-[1.85] tracking-[-0.005em]">
-                  {turn.words.map((word) => {
-                    const isActiveWord = word.id === activeWordId;
-                    const isSpokenInActiveTurn =
-                      isActiveTurn && !isActiveWord && word.end <= currentTime;
-                    const isSearchMatch =
-                      normalizedQuery.length > 0 &&
-                      word.text.toLowerCase().includes(normalizedQuery);
-
-                    let wordClass =
-                      "inline cursor-pointer rounded-md px-[2.5px] py-[1px] transition-colors duration-100 ";
-
-                    if (isActiveWord) {
-                      wordClass += `word-active-pop font-semibold ${theme.wordPopBg} ${theme.wordPopText} ${theme.wordPopShadow} mx-[1px] px-1.5`;
-                    } else if (isSearchMatch) {
-                      wordClass +=
-                        "bg-amber-400/25 font-medium text-amber-200 ring-1 ring-amber-400/40";
-                    } else if (isActiveTurn) {
-                      wordClass += isSpokenInActiveTurn
-                        ? "text-zinc-100 hover:bg-white/10"
-                        : "text-zinc-400 hover:bg-white/10 hover:text-zinc-200";
-                    } else {
-                      wordClass +=
-                        "text-zinc-300/90 hover:bg-white/[0.08] hover:text-white";
-                    }
-
-                    return (
-                      <span key={word.id}>
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          onClick={() => onSeekToWord(word)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              onSeekToWord(word);
-                            }
-                          }}
-                          title={`Jump to ${formatTimestamp(word.start)}`}
-                          className={wordClass}
-                        >
-                          {word.text}
-                        </span>{" "}
-                      </span>
-                    );
-                  })}
-                </p>
-              </div>
-            );
-          })
+        {filteredSpeakerId && (
+          <button type="button" className="speaker-filter-chip button-quiet" onClick={() => onSelectSpeaker(null)}>
+            {speakersById[filteredSpeakerId]?.label ?? "Speaker filter"} <X size={14} aria-hidden="true" />
+          </button>
         )}
+        {normalizedQuery && <span role="status" className="col-span-full pb-1 text-xs text-muted">
+          {visibleTurns.length} matching {visibleTurns.length === 1 ? "turn" : "turns"}
+        </span>}
       </div>
 
-      {/* Floating Jump-to-Live Button */}
-      {userScrolledAway && activeTurnId && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center">
-          <button
-            type="button"
-            onClick={jumpToLive}
-            className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-indigo-400/40 bg-indigo-600/95 px-4 py-2 text-xs font-semibold text-white shadow-xl shadow-indigo-950/60 backdrop-blur transition hover:scale-[1.03] hover:bg-indigo-500"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            Jump to live speaker
-          </button>
-        </div>
+      <div ref={scrollRef} onScroll={handleScroll} className="cue-list transcript-scroll relative min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-b-[18px] px-3 sm:px-5">
+        {visibleTurns.length === 0 ? (
+          <div className="grid min-h-44 content-center justify-items-center gap-2 text-center">
+            <p className="text-sm text-muted">No matching lines.</p>
+            <button type="button" className="button-quiet" onClick={() => { setSearchQuery(""); onSelectSpeaker(null); }}>Clear filters</button>
+          </div>
+        ) : visibleTurns.map((turn) => {
+          const speaker = speakersById[turn.speakerId] || { label: "Speaker", colorKey: "indigo" as const };
+          const theme = SPEAKER_THEMES[speaker.colorKey];
+          const isActive = turn.id === activeTurnId;
+          const ad = findOverlappingAd(turn, transcript.sponsoredSegments || []);
+
+          let textOffset = 0;
+          const text = turn.words.map((word) => word.text).join(" ").toLowerCase();
+          return (
+            <div key={turn.id}
+              ref={(element) => { if (element) turnRefs.current.set(turn.id, element); else turnRefs.current.delete(turn.id); }}
+              className={`transcript-turn ${isActive ? `${theme.activeCardBg} ${theme.activeCardBorder}` : ""}`}
+              data-active={isActive || undefined}
+              data-sponsor={Boolean(ad) || undefined}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-x-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className={`grid size-7 shrink-0 place-items-center rounded-full text-[11px] font-bold ${theme.avatarBg} ${theme.avatarText}`} aria-hidden="true">
+                    {getSpeakerInitials(speaker.label)}
+                  </span>
+                  {editingTurnId === turn.id ? (
+                    <input type="text" aria-label="Speaker name" autoFocus value={editingDraft}
+                      onChange={(event) => setEditingDraft(event.target.value)}
+                      onBlur={() => commitInlineRename(turn.speakerId)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") commitInlineRename(turn.speakerId);
+                        if (event.key === "Escape") setEditingTurnId(null);
+                      }}
+                      className="max-w-40 rounded-md border border-line bg-white px-2 py-1 text-sm font-bold"
+                    />
+                  ) : (
+                    <button type="button" title="Rename speaker" aria-label={`Rename ${speaker.label}`}
+                      className="group flex min-h-9 min-w-0 items-center gap-1.5 rounded px-1 text-sm font-bold"
+                      onClick={() => { setEditingTurnId(turn.id); setEditingDraft(speaker.label); }}
+                    >
+                      <span className="truncate">{speaker.label}</span>
+                      <Pencil size={12} aria-hidden="true" className="shrink-0 text-muted opacity-0 group-focus-visible:opacity-100 group-hover:opacity-100" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {ad && (
+                    <button type="button" className="inline-flex min-h-10 items-center gap-1 rounded-md bg-[#f7dfb4] px-2 text-xs font-bold text-[#5b330c] hover:bg-[#f3d09a]"
+                      onClick={() => onSeekToTime(ad.end + 0.1)} title={ad.brand ? `Skip ${ad.brand} sponsor segment` : "Skip sponsor segment"}>
+                      <SkipForward size={14} aria-hidden="true" /> Skip sponsor
+                    </button>
+                  )}
+                  <button type="button" onClick={() => onSeekToTurn(turn)}
+                    aria-label={`Jump to ${formatTimestamp(turn.start)}`} title="Jump to this time"
+                    className="inline-flex min-h-10 items-center gap-1 rounded-md bg-accent-soft px-2 font-mono text-[13px] font-semibold text-accent hover:bg-[#ded6fa]">
+                    <Play size={11} fill="currentColor" aria-hidden="true" /> {formatTimestamp(turn.start)}
+                  </button>
+                </div>
+              </div>
+
+              <p className="mt-1 text-[15px] leading-[1.7] wrap-anywhere sm:pl-9">
+                {turn.words.map((word, index) => {
+                  const wordStart = textOffset;
+                  const wordEnd = wordStart + word.text.length;
+                  textOffset = wordEnd + 1;
+                  const matchStart = normalizedQuery ? text.indexOf(normalizedQuery, Math.max(0, wordStart - normalizedQuery.length + 1)) : -1;
+                  const isMatch = matchStart !== -1 && matchStart < wordEnd && matchStart + normalizedQuery.length > wordStart;
+                  const isCurrent = word.id === activeWordId;
+                  return (
+                    <span key={word.id}>
+                      <span role="button" tabIndex={index === 0 ? 0 : -1} data-transcript-word
+                        aria-label={`${word.text}, ${formatTimestamp(word.start)}`}
+                        onClick={() => onSeekToWord(word)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            onSeekToWord(word);
+                          } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                            event.preventDefault();
+                            const words = event.currentTarget.closest("p")?.querySelectorAll<HTMLElement>("[data-transcript-word]");
+                            words?.[index + (event.key === "ArrowRight" ? 1 : -1)]?.focus();
+                          }
+                        }}
+                        title={`Jump to ${formatTimestamp(word.start)}`}
+                        className={`transcript-word ${isCurrent ? "transcript-word-current" : isMatch ? "bg-amber-100 text-amber-950" : ""}`}
+                      >
+                        {word.text}
+                      </span>{" "}
+                    </span>
+                  );
+                })}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+
+      {isVisible && userScrolledAway && activeTurnId && !normalizedQuery && (
+        window.matchMedia("(max-width: 639px)").matches
+          ? createPortal(
+              <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center">
+                <button type="button" onClick={jumpToLive} className="button-primary pointer-events-auto shadow-lg">
+                  <ArrowDown size={16} aria-hidden="true" /> Return to playback
+                </button>
+              </div>,
+              document.body
+            )
+          : <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center">
+              <button type="button" onClick={jumpToLive} className="button-primary pointer-events-auto shadow-lg">
+                <ArrowDown size={16} aria-hidden="true" /> Return to playback
+              </button>
+            </div>
       )}
-    </div>
+    </section>
   );
 }

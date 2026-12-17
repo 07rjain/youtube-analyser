@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowUpRight,
   Bot,
   Check,
   Code2,
@@ -11,11 +12,9 @@ import {
   Pause,
   Play,
   Send,
-  Sparkles,
   Trash2,
-  User,
-  Wand2,
 } from "lucide-react";
+import { DEMO_QUESTIONS } from "@/lib/demo";
 import { formatTimestamp } from "@/lib/youtube";
 import type { ChatMessage, PlayerAction } from "@/types/transcript";
 
@@ -24,6 +23,9 @@ interface VideoChatPanelProps {
   loading: boolean;
   currentTime: number;
   isDemo: boolean;
+  hasGeminiKey: boolean;
+  onOpenSettings: () => void;
+  onDemoQuestion: (question: string) => void;
   autoControlPlayer: boolean;
   onToggleAutoControl: () => void;
   onSendMessage: (message: string, opts?: { forceInspectCurrentFrame?: boolean }) => void;
@@ -34,16 +36,16 @@ interface VideoChatPanelProps {
 
 const QUICK_PROMPTS = [
   {
-    label: "Key takeaways + timestamps",
+    label: "Summarize key moments",
     prompt: "Summarize the key takeaways from this video with clickable timestamps for each point.",
   },
   {
-    label: "Look at current frame",
+    label: "Explain this frame",
     prompt: "Look closely at what is shown on screen right now and explain it in detail.",
     inspectFrame: true,
   },
   {
-    label: "Build the code / concept",
+    label: "Build from the video",
     prompt:
       "Based on what they show or describe in this video, write a complete, working implementation using best practices.",
   },
@@ -94,7 +96,7 @@ function InlineMarkdown({
                 type="button"
                 onClick={() => onSeekTo(sec)}
                 title={`Jump video to ${tsMatch[1]}`}
-                className="mx-0.5 inline-flex items-center rounded-md border border-indigo-400/35 bg-indigo-500/20 px-1.5 py-0.2 font-mono text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/35 hover:text-white"
+                className="mx-0.5 inline-flex rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-xs font-semibold text-accent hover:underline"
               >
                 {tsMatch[2] ? `${tsMatch[1]}–${tsMatch[2]}` : tsMatch[1]}
               </button>
@@ -106,7 +108,7 @@ function InlineMarkdown({
           return (
             <code
               key={i}
-              className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[12px] text-emerald-200"
+              className="rounded bg-canvas px-1.5 py-0.5 font-mono text-[12px] text-accent"
             >
               {tok.slice(1, -1)}
             </code>
@@ -115,7 +117,7 @@ function InlineMarkdown({
 
         if (tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4) {
           return (
-            <strong key={i} className="font-semibold text-white">
+            <strong key={i} className="font-semibold text-ink">
               {tok.slice(2, -2)}
             </strong>
           );
@@ -181,7 +183,7 @@ function MarkdownMessage({
   const segments = content.split(/(```[\s\S]*?```)/g);
 
   return (
-    <div className="space-y-2 text-[13.5px] leading-relaxed text-zinc-200">
+    <div className="space-y-2 text-sm leading-relaxed text-ink wrap-anywhere">
       {segments.map((seg, idx) => {
         if (seg.startsWith("```") && seg.endsWith("```")) {
           const inner = seg.slice(3, -3);
@@ -204,7 +206,7 @@ function MarkdownMessage({
                 return (
                   <h4
                     key={li}
-                    className="pt-1 text-sm font-semibold text-white"
+                    className="pt-1 text-sm font-semibold text-ink"
                   >
                     <InlineMarkdown
                       text={trimmed.replace(/^#{1,3}\s+/, "")}
@@ -232,7 +234,7 @@ function MarkdownMessage({
               if (numMatch) {
                 return (
                   <div key={li} className="flex items-start gap-2 pl-1">
-                    <span className="font-mono text-xs font-semibold text-indigo-300">
+                    <span className="font-mono text-xs font-semibold text-accent">
                       {numMatch[1]}
                     </span>
                     <span>
@@ -260,6 +262,9 @@ export function VideoChatPanel({
   loading,
   currentTime,
   isDemo,
+  hasGeminiKey,
+  onOpenSettings,
+  onDemoQuestion,
   autoControlPlayer,
   onToggleAutoControl,
   onSendMessage,
@@ -268,10 +273,12 @@ export function VideoChatPanel({
   onExecuteAction,
 }: VideoChatPanelProps) {
   const [input, setInput] = useState("");
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
+  const sampleMode = isDemo && !hasGeminiKey;
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    const feed = feedRef.current;
+    if (feed) feed.scrollTop = feed.scrollHeight;
   }, [messages, loading]);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -279,85 +286,53 @@ export function VideoChatPanel({
     const trimmed = input.trim();
     if (!trimmed || loading) return;
     setInput("");
-    onSendMessage(trimmed);
+    if (sampleMode) onDemoQuestion(trimmed);
+    else onSendMessage(trimmed);
   };
 
   return (
-    <div className="flex h-full flex-col">
-      {/* Chat Controls Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0c1018]/90 px-4 py-2.5">
-        <div className="flex items-center gap-2 text-xs text-zinc-400">
-          <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-          <span>
-            Grounded in transcript +{" "}
-            <strong className="text-zinc-200">live video frame inspection</strong>{" "}
-            + Gemini knowledge
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleAutoControl}
-            title="Allow AI to automatically seek/pause the player when answering"
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-              autoControlPlayer
-                ? "border-indigo-400/35 bg-indigo-500/15 text-indigo-200"
-                : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <Wand2 className="h-3 w-3" />
-            AI Player Control: {autoControlPlayer ? "ON" : "OFF"}
-          </button>
-
+    <div className={hasGeminiKey ? "flex h-full flex-col" : "sample-chat flex flex-col"}>
+      {(hasGeminiKey || isDemo) && (
+        <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-1.5 sm:px-5">
+          {hasGeminiKey ? (
+            <label className="flex min-h-10 cursor-pointer items-center gap-2 text-[13px] font-semibold text-muted">
+              <input type="checkbox" className="switch-input" checked={autoControlPlayer} onChange={onToggleAutoControl} />
+              Let AI control playback
+            </label>
+          ) : (
+            <span className="flex min-h-10 items-center text-sm font-semibold text-muted">Demo chat · No key needed</span>
+          )}
           {messages.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearChat}
-              title="Clear chat history"
-              className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-1.5 text-zinc-400 transition hover:bg-white/[0.08] hover:text-white"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
+            <button type="button" className="button-plain" onClick={onClearChat} title="Clear chat" aria-label="Clear chat" disabled={loading}>
+              <Trash2 size={16} aria-hidden="true" />
             </button>
           )}
         </div>
-      </div>
+      )}
 
-      {/* Message Feed */}
-      <div className="transcript-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
+      <div ref={feedRef} role="log" aria-label="Chat messages" className="transcript-scroll min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
         {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center py-8 text-center">
-            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-400/30">
-              <Bot className="h-5 w-5" />
-            </div>
-            <h3 className="text-sm font-semibold text-white">
-              Ask anything about this video
-            </h3>
-            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-400">
-              Gemini can cite exact timestamps, zoom into high-res video frames
-              to read code or diagrams on screen, take over playback to jump to
-              relevant moments, and build complete code using its own knowledge.
+          <div className="flex flex-col items-start px-1 py-3 sm:px-4">
+            <h2 className="font-[family-name:var(--font-display)] text-[26px] font-bold tracking-tight">Ask about this video</h2>
+            <p className="mt-1 max-w-[340px] text-sm leading-relaxed text-muted">
+              Get an answer with timestamps you can use to jump straight to the relevant moment.
             </p>
-
-            <div className="mt-5 flex max-w-lg flex-wrap justify-center gap-2">
-              {QUICK_PROMPTS.filter((p) => !isDemo || !p.inspectFrame).map(
-                (item) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    disabled={loading}
-                    onClick={() =>
-                      onSendMessage(item.prompt, {
-                        forceInspectCurrentFrame: item.inspectFrame,
-                      })
-                    }
-                    className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-indigo-400/40 hover:bg-indigo-500/10 hover:text-white disabled:opacity-50"
-                  >
-                    {item.label}
+            {isDemo && !hasGeminiKey ? (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {DEMO_QUESTIONS.map(({ question }) => (
+                  <button key={question} className="button-plain border border-line text-accent" type="button" onClick={() => onDemoQuestion(question)}><ArrowUpRight size={14} aria-hidden="true" /> {question}</button>
+                ))}
+              </div>
+            ) : hasGeminiKey ? (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {QUICK_PROMPTS.filter((prompt) => !isDemo || !prompt.inspectFrame).map((prompt) => (
+                  <button key={prompt.label} type="button" className="button-quiet" disabled={loading}
+                    onClick={() => onSendMessage(prompt.prompt, { forceInspectCurrentFrame: prompt.inspectFrame })}>
+                    {prompt.label}
                   </button>
-                )
-              )}
-            </div>
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : (
           messages.map((msg) => (
@@ -368,20 +343,20 @@ export function VideoChatPanel({
               }`}
             >
               {msg.role === "assistant" && (
-                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/40">
+                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
                   <Bot className="h-3.5 w-3.5" />
                 </div>
               )}
 
               <div
-                className={`max-w-[88%] rounded-2xl px-4 py-3 ${
+                className={`min-w-0 max-w-[90%] rounded-xl px-3 py-3 sm:px-4 ${
                   msg.role === "user"
-                    ? "bg-indigo-500 text-sm text-white shadow-md shadow-indigo-500/20"
-                    : "border border-white/[0.08] bg-white/[0.03]"
+                    ? "bg-accent-soft text-sm text-ink"
+                    : "border border-line bg-surface"
                 }`}
               >
                 {msg.role === "user" ? (
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed">
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed wrap-anywhere">
                     {msg.content}
                   </p>
                 ) : (
@@ -396,7 +371,7 @@ export function VideoChatPanel({
                             type="button"
                             onClick={() => onSeekTo(ins.start, true)}
                             title={ins.focus}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-canvas px-2.5 py-1.5 text-xs font-medium text-muted hover:bg-accent-soft"
                           >
                             <Eye className="h-3 w-3" />
                             Watched frames {formatTimestamp(ins.start)}–
@@ -410,7 +385,7 @@ export function VideoChatPanel({
                             type="button"
                             onClick={() => onExecuteAction(act)}
                             title={act.reason || "Run player action"}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent hover:underline"
                           >
                             {act.type === "pause" ? (
                               <Pause className="h-3 w-3" />
@@ -435,8 +410,8 @@ export function VideoChatPanel({
 
                     {/* Clickable Referenced Timestamp Pills */}
                     {msg.citations && msg.citations.length > 0 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5">
+                        <span className="text-xs font-semibold text-muted">
                           Jump to:
                         </span>
                         {msg.citations.map((c, ci) => (
@@ -444,9 +419,9 @@ export function VideoChatPanel({
                             key={ci}
                             type="button"
                             onClick={() => onSeekTo(c.start, true)}
-                            className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[11px] text-indigo-200 transition hover:border-indigo-400/40 hover:bg-indigo-500/20 hover:text-white"
+                            className="inline-flex min-h-8 items-center gap-1.5 rounded-md bg-accent-soft px-2 py-1.5 font-mono text-xs text-accent hover:underline"
                           >
-                            {c.label}
+                            <Play size={11} fill="currentColor" aria-hidden="true" /> {c.label}
                           </button>
                         ))}
                       </div>
@@ -455,39 +430,48 @@ export function VideoChatPanel({
                 )}
               </div>
 
-              {msg.role === "user" && (
-                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-200">
-                  <User className="h-3.5 w-3.5" />
-                </div>
-              )}
+
             </div>
           ))
         )}
 
         {loading && (
           <div className="flex items-center gap-3">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/40">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             </div>
-            <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] px-4 py-2.5 text-xs text-zinc-400">
-              Thinking (and inspecting video frames if needed)...
+            <div className="rounded-2xl border border-line bg-surface px-4 py-2.5 text-sm text-muted">
+              Finding an answer…
             </div>
           </div>
         )}
 
-        <div ref={endRef} />
+
+
       </div>
 
-      {/* Chat Composer */}
+      {!hasGeminiKey && !sampleMode ? (
+        <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2.5 text-sm text-muted sm:px-5">
+          <p className="min-w-[136px] flex-1 leading-relaxed">Connect Gemini to ask your own questions.</p>
+          <button type="button" className="button-quiet" onClick={onOpenSettings}>Add Gemini key</button>
+        </div>
+      ) : (
       <form
         onSubmit={handleSubmit}
-        className="border-t border-white/[0.07] bg-[#0c1018] p-3"
+        className="rounded-b-[18px] border-t border-line bg-surface p-3"
       >
+        {sampleMode && (
+          <div className="mb-2 flex items-center justify-between gap-2 px-1 text-xs text-muted">
+            <span>Transcript demo</span>
+            <button type="button" className="shrink-0 rounded px-1 py-1 font-bold text-accent hover:underline" onClick={onOpenSettings}>Add Gemini key</button>
+          </div>
+        )}
         <div className="flex items-center gap-2">
           {!isDemo && (
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || !hasGeminiKey}
+              aria-label="Inspect current frame"
               onClick={() => {
                 const q =
                   input.trim() ||
@@ -496,7 +480,7 @@ export function VideoChatPanel({
                 onSendMessage(q, { forceInspectCurrentFrame: true });
               }}
               title={`Inspect video frames around ${formatTimestamp(currentTime)}`}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-40"
+              className="button-quiet shrink-0"
             >
               <Eye className="h-3.5 w-3.5" />
               <span className="hidden sm:inline font-mono">
@@ -509,19 +493,22 @@ export function VideoChatPanel({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask a question, ask to inspect a frame, or say 'build this code'..."
-            className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-400/60"
+            aria-label="Ask about this video"
+            placeholder="Ask a question about the video…"
+            className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-3 py-2 text-base placeholder:text-muted focus:border-accent"
           />
 
           <button
             type="submit"
+            aria-label="Send question"
             disabled={loading || !input.trim()}
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500 text-white shadow-md shadow-indigo-500/25 transition hover:bg-indigo-400 disabled:opacity-40"
+            className="button-primary shrink-0"
           >
             <Send className="h-4 w-4" />
           </button>
         </div>
       </form>
+      )}
     </div>
   );
 }

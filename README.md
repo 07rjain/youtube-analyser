@@ -19,3 +19,13 @@ pnpm dev
 ```
 
 Open `http://localhost:3000`.
+
+The built-in interview demo uses synthetic Piper voices and two Unsplash studio photos ([first](https://images.unsplash.com/photo-1589903308904-1010c2294adc), [second](https://images.unsplash.com/photo-1478737270239-2f02b77fc618)).
+
+## Hosted beta
+
+The hosted app uses a Gemini key supplied by each user in Settings. A shared environment key is ignored on Vercel. Use the built-in demo to try synced playback, sponsor skipping, and timestamped questions without a key. For your own videos, use a public YouTube link. Google provides [Gemini’s YouTube URL support in preview](https://ai.google.dev/gemini-api/docs/video-understanding#youtube).
+
+Treat saved browser keys as credentials. The app forwards the key to its server to authenticate Gemini requests. See [Privacy and data use](https://ytanalyzer.subdomain.wtf/privacy) for data handling and the [issue tracker](https://github.com/07rjain/youtube-analyser/issues) for help.
+
+The app bounds the transcript cache and request counters in memory. Those limits apply per server instance. Use Vercel’s firewall and account usage alerts for shared limits or monitoring across instances. For rollback, select the last known-good deployment in the Vercel project.
