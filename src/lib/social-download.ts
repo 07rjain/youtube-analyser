@@ -107,6 +107,8 @@ export async function downloadSocialVideo(video: SocialVideo, requestSignal: Abo
       "--no-cache-dir", "--no-cookies-from-browser", "--no-cookies",
       "--no-playlist", "--playlist-items", "1",
       "--use-extractors", EXTRACTORS[source.platform],
+      // Instagram can omit Reel audio from the public formats it returns over IPv6.
+      ...(source.platform === "instagram" ? ["--force-ipv4"] : []),
       "--no-warnings", "--no-progress", "--socket-timeout", "10",
       "--retries", "0", "--extractor-retries", "0",
       "--max-filesize", String(MAX_BYTES),
