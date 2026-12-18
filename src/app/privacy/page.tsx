@@ -22,6 +22,10 @@ export default function PrivacyPage() {
           <p>TubeScript sends the public YouTube video link to Gemini for transcription or frame inspection. For chat, Gemini receives your question, relevant video context, and recent messages. YouTube’s embedded player connects to YouTube for playback. Review the <a href="https://ai.google.dev/gemini-api/terms" className="text-accent underline">Gemini API terms</a> and <a href="https://policies.google.com/privacy" className="text-accent underline">Google privacy policy</a> for information about Google’s handling of these requests.</p>
         </section>
         <section>
+          <h2 className="mb-1 text-lg font-bold text-ink">Social video downloads</h2>
+          <p>When you request a download, TubeScript uses your video link to contact the platform and stream the MP4 to your browser. The app does not save the video or send the link to Gemini.</p>
+        </section>
+        <section>
           <h2 className="mb-1 text-lg font-bold text-ink">What TubeScript keeps</h2>
           <p>TubeScript has no accounts. Chat history stays in the open workspace. A generated public-video transcript may be reused from server memory for up to one hour. The app uses a short-lived network identifier to limit requests, and records error codes and request IDs for troubleshooting.</p>
         </section>

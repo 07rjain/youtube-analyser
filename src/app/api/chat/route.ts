@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
-import { isJsonObject, limitGeminiRequests, missingGeminiKey, readJsonObject, requestGeminiKey } from "@/lib/api-request";
+import { isJsonObject, limitRequests, missingGeminiKey, readJsonObject, requestGeminiKey } from "@/lib/api-request";
 import { geminiErrorResponse } from "@/lib/gemini";
 import { DEFAULT_MODEL_ID, isValidGeminiModelId } from "@/lib/models";
 import { runVideoChatWithGemini } from "@/lib/video-chat";
@@ -57,7 +57,7 @@ export async function POST(request: Request) {
   if (apiKey instanceof NextResponse) return apiKey;
   if (!apiKey) return missingGeminiKey();
 
-  const limited = limitGeminiRequests(request, "chat");
+  const limited = limitRequests(request, "chat");
   if (limited) return limited;
 
   const model = isValidGeminiModelId(body.model) ? body.model.trim() : DEFAULT_MODEL_ID;

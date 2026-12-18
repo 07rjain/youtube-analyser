@@ -1,6 +1,6 @@
 # TubeScript — Gemini-Powered YouTube Conversation Transcripts
 
-Paste any public YouTube URL to transcribe every speaker directly with **Gemini** (no video downloads, no `yt-dlp`, no cookies) and watch active speakers and words pop out in real time synced with the official YouTube IFrame Player.
+Paste any public YouTube URL to transcribe every speaker directly with **Gemini**, without downloading YouTube media or using account cookies and watch active speakers and words pop out in real time synced with the official YouTube IFrame Player.
 
 ## Features
 
@@ -29,3 +29,9 @@ The hosted app uses a Gemini key supplied by each user in Settings. A shared env
 Treat saved browser keys as credentials. The app forwards the key to its server to authenticate Gemini requests. See [Privacy and data use](https://ytanalyzer.subdomain.wtf/privacy) for data handling and the [issue tracker](https://github.com/07rjain/youtube-analyser/issues) for help.
 
 The app bounds the transcript cache and request counters in memory. Those limits apply per server instance. Use Vercel’s firewall and account usage alerts for shared limits or monitoring across instances. For rollback, select the last known-good deployment in the Vercel project.
+
+## Social video downloads
+
+Open **Downloads** and paste a public video or Reel URL from Facebook, X, Instagram, or TikTok. The download serves an MP4 with a 64 MB limit and requires no Gemini key. Access and available MP4 formats depend on the platform and the individual post. The downloader does not use account cookies or credentials.
+
+The Linux production build installs and traces a pinned, checksum-verified yt-dlp binary. Run `pnpm setup:downloader` for local Linux development. Other development platforms can use an installed yt-dlp on PATH or set `YTDLP_PATH` to its executable.

@@ -1,10 +1,13 @@
 "use client";
 
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AudioLines,
   ChevronDown,
+  Download,
   ExternalLink,
   FastForward,
   FileText,
@@ -27,6 +30,7 @@ import { UrlInputBar } from "./UrlInputBar";
 import { VideoChatPanel } from "./VideoChatPanel";
 import { YouTubePlayer, type YouTubePlayerHandle } from "./YouTubePlayer";
 import { DEFAULT_GEMINI_MODELS, DEFAULT_MODEL_ID } from "@/lib/model-presets";
+import { parseSocialVideo } from "@/lib/social-video";
 import { answerDemoQuestion } from "@/lib/demo";
 import { formatTimestamp } from "@/lib/youtube";
 import type {
@@ -110,6 +114,7 @@ function findActiveIndices(
 }
 
 export function Workspace() {
+  const router = useRouter();
   const videoOptionsRef = useRef<HTMLDialogElement>(null);
   const sheetDragStart = useRef<number | null>(null);
   const videoHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -302,6 +307,12 @@ export function Workspace() {
         return;
       }
 
+      const socialVideo = !isDemo && parseSocialVideo(targetUrl);
+      if (socialVideo) {
+        router.push(`/download#${encodeURIComponent(socialVideo.url.href)}`);
+        return;
+      }
+
       if (!isDemo && !hasGeminiKey) {
         setApiKeyModalOpen(true);
         setMissingKeyError(true);
@@ -361,7 +372,7 @@ export function Workspace() {
         setLoading(false);
       }
     },
-    [url, model, hasGeminiKey, geminiApiKey]
+    [url, model, hasGeminiKey, geminiApiKey, router]
   );
 
   useEffect(() => {
@@ -708,13 +719,18 @@ export function Workspace() {
             <span className="text-[17px] font-extrabold tracking-tight">TubeScript</span>
           </button>
           <div className="flex items-center gap-1.5 sm:gap-3">
+            {!transcript && (
+              <Link href="/download" className="button-plain px-2 sm:px-3">
+                <Download size={16} aria-hidden="true" className="hidden sm:block" /> Downloads
+              </Link>
+            )}
             {transcript && (
               <button type="button" className="button-quiet" onClick={goHome} disabled={loading}>
                 <Plus size={16} aria-hidden="true" /> <span>New video</span>
               </button>
             )}
             <button type="button" className="button-plain" onClick={() => setApiKeyModalOpen(true)} aria-label="Settings">
-              <Settings size={17} aria-hidden="true" /> <span className={transcript ? "hidden sm:inline" : ""}>Settings</span>
+              <Settings size={17} aria-hidden="true" /> <span className="hidden sm:inline">Settings</span>
             </button>
           </div>
         </div>

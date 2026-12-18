@@ -4,9 +4,10 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "pnpm setup:downloader && next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "setup:downloader": "node scripts/install-downloader.mjs"
   },
   "dependencies": {
     "@google/genai": "^1.35.0",

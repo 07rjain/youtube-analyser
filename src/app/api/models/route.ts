@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { limitGeminiRequests, readJsonObject, requestGeminiKey } from "@/lib/api-request";
+import { limitRequests, readJsonObject, requestGeminiKey } from "@/lib/api-request";
 import { DEFAULT_GEMINI_MODELS, listLiveGeminiModels } from "@/lib/models";
 
 export const runtime = "nodejs";
@@ -14,7 +14,7 @@ export async function POST(request: Request) {
   const fallback = () => NextResponse.json({ models: DEFAULT_GEMINI_MODELS, live: false });
   if (!apiKey) return fallback();
 
-  const limited = limitGeminiRequests(request, "models");
+  const limited = limitRequests(request, "models");
   if (limited) return limited;
 
   try {

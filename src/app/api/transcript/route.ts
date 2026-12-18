@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
-import { limitGeminiRequests, missingGeminiKey, readJsonObject, requestGeminiKey } from "@/lib/api-request";
+import { limitRequests, missingGeminiKey, readJsonObject, requestGeminiKey } from "@/lib/api-request";
 import { getCachedTranscript, setCachedTranscript } from "@/lib/cache";
 import { getDemoTranscript } from "@/lib/demo";
 import { geminiErrorResponse, transcribeYouTubeWithGemini } from "@/lib/gemini";
@@ -31,7 +31,7 @@ export async function POST(request: Request) {
     const cached = getCachedTranscript(videoId, model);
     if (cached) return NextResponse.json(cached);
   }
-  const limited = limitGeminiRequests(request, "transcript");
+  const limited = limitRequests(request, "transcript");
   if (limited) return limited;
 
   const requestId = randomUUID().slice(0, 8);

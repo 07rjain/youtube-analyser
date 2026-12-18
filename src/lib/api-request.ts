@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 
 type JsonObject = Record<string, unknown>;
-type GeminiOperation = "transcript" | "chat" | "models";
+type ApiOperation = "transcript" | "chat" | "models" | "download";
 
 const REQUEST_LIMITS = {
   transcript: { count: 8, windowMs: 10 * 60_000 },
   chat: { count: 40, windowMs: 5 * 60_000 },
   models: { count: 20, windowMs: 5 * 60_000 },
-} satisfies Record<GeminiOperation, { count: number; windowMs: number }>;
+  download: { count: 12, windowMs: 5 * 60_000 },
+} satisfies Record<ApiOperation, { count: number; windowMs: number }>;
 
 const rateWindows = new Map<string, { count: number; expiresAt: number }>();
 const MAX_RATE_WINDOWS = 2_048;
@@ -77,7 +78,7 @@ export function missingGeminiKey() {
   );
 }
 
-export function limitGeminiRequests(request: Request, operation: GeminiOperation): NextResponse | null {
+export function limitRequests(request: Request, operation: ApiOperation): NextResponse | null {
   const now = Date.now();
   const { count, windowMs } = REQUEST_LIMITS[operation];
 
