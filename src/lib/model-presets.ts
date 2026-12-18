@@ -1,8 +1,14 @@
 import type { GeminiModelOption } from "@/types/transcript";
 
 export const DEFAULT_MODEL_ID = "gemini-4-hydrogen";
+export const GEMINI_HELIUM_MODEL_ID = "gemini-helium";
 
 export const DEFAULT_GEMINI_MODELS: GeminiModelOption[] = [
+  {
+    id: GEMINI_HELIUM_MODEL_ID,
+    label: "Gemini Helium",
+    shortLabel: "Helium",
+  },
   {
     id: "gemini-4-hydrogen",
     label: "Gemini 4 Hydrogen",

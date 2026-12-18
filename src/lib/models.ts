@@ -3,6 +3,7 @@ import type { GeminiModelOption } from "@/types/transcript";
 import {
   DEFAULT_GEMINI_MODELS,
   DEFAULT_MODEL_ID,
+  GEMINI_HELIUM_MODEL_ID,
   isValidGeminiModelId,
 } from "./model-presets";
 
@@ -27,6 +28,8 @@ const EXCLUDED_MODEL_PATTERNS = [
 ];
 
 function extractModelVersionScore(id: string): number {
+  // Helium is the successor to Gemini 4 Hydrogen and has an unversioned API ID.
+  if (id === GEMINI_HELIUM_MODEL_ID) return 400.06;
   const match = id.match(/^gemini-(\d+)(?:\.(\d+))?/i);
   if (!match) return 0;
   const major = Number(match[1]) || 0;

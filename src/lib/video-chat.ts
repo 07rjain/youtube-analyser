@@ -16,6 +16,7 @@ import type {
   PlayerAction,
 } from "@/types/transcript";
 import { classifyGeminiError, parseTimeToSeconds } from "./gemini";
+import { GEMINI_HELIUM_MODEL_ID } from "./model-presets";
 import { formatTimestamp } from "./youtube";
 
 const INSPECT_FRAMES_TOOL: FunctionDeclaration = {
@@ -174,7 +175,7 @@ async function executeFrameInspection(
     ],
     config: {
       mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
-      temperature: 0.1,
+      temperature: model === GEMINI_HELIUM_MODEL_ID ? undefined : 0.1,
     },
   });
 
@@ -296,7 +297,7 @@ export async function runVideoChatWithGemini(
         contents,
         config: {
           systemInstruction,
-          temperature: 0.3,
+          temperature: model === GEMINI_HELIUM_MODEL_ID ? undefined : 0.3,
           tools: round < MAX_TOOL_ROUNDS ? [{ functionDeclarations: tools }] : undefined,
         },
       });

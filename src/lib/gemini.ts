@@ -9,6 +9,7 @@ import type {
   TranscriptTurn,
   TranscriptWord,
 } from "@/types/transcript";
+import { GEMINI_HELIUM_MODEL_ID } from "./model-presets";
 import { buildSpeakerSummaries, fetchVideoMetadata, type VideoMetadata } from "./youtube";
 import { PLATFORM_NAMES, type SocialVideo } from "./social-video";
 import type { SocialMediaFile } from "./social-download";
@@ -542,7 +543,7 @@ async function analyzeVideoWithGemini(
         ],
         config: {
           mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
-          temperature: 0.1,
+          temperature: model === GEMINI_HELIUM_MODEL_ID ? undefined : 0.1,
           responseMimeType: "application/json",
           responseSchema: TRANSCRIPT_RESPONSE_SCHEMA,
           abortSignal: signal,

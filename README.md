@@ -4,7 +4,7 @@ Paste any public YouTube URL to transcribe every speaker directly with **Gemini*
 
 ## Features
 
-- **Native YouTube Access via Gemini (`@google/genai`)**: Passes public YouTube URLs directly to Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, plus `gemini-3.8-flash`) and dynamically loads live available models from your API key via `ai.models.list()`.
+- **Native YouTube Access via Gemini (`@google/genai`)**: Passes public YouTube URLs directly to models such as Gemini Helium (`gemini-helium`) and Gemini 4 Hydrogen. The Settings picker loads the models available to your API key via `ai.models.list()`.
 - **Multimodal Speaker Diarization**: Gemini uses both voice and on-screen cues to identify speakers and label names/roles automatically.
 - **Live Word Pop-Out & Active Speaker Highlight**: Official YouTube IFrame Player API synced at 60fps (`requestAnimationFrame`), click any word to jump, smart auto-scroll with "Jump to live speaker", and keyboard shortcuts (`Space`, `←`, `→`).
 - **Conversation Tools**: Inline speaker renaming, speaker speaking-time share & filtering, instant search, caching, and Markdown / timed JSON export.
