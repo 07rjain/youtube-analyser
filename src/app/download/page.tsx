@@ -26,7 +26,7 @@ export default function DownloadPage() {
         <VideoDownloadForm />
       </div>
       <p className="mt-5 text-sm leading-relaxed text-muted">
-        Up to 64 MB per video. Use this for videos you own or have permission to save. Private posts and videos that require sign-in aren’t supported.
+        Up to 64 MB per video. Audio is included when the platform makes it available. Use this for videos you own or have permission to save. The post must open without signing in.
       </p>
     </main>
   );

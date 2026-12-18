@@ -1,8 +1,10 @@
 import {
   GoogleGenAI,
+  FileState,
   MediaResolution,
   Type,
   type Content,
+  type FileData,
   type FunctionDeclaration,
 } from "@google/genai";
 import type {
@@ -19,7 +21,7 @@ import { formatTimestamp } from "./youtube";
 const INSPECT_FRAMES_TOOL: FunctionDeclaration = {
   name: "inspect_video_frames",
   description:
-    "Visually inspect high-resolution frames of a specific time window of the YouTube video. Use this whenever the user asks about code on screen, slides, diagrams, charts, UI, visual details, what is happening right now at the current timestamp, or when the transcript lacks visual context (such as silent/no-voice videos).",
+    "Visually inspect high-resolution frames of a specific time window of the video. Use this whenever the user asks about code on screen, slides, diagrams, charts, UI, visual details, what is happening right now at the current timestamp, or when the transcript lacks visual context (such as silent/no-voice videos).",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -50,7 +52,7 @@ const INSPECT_FRAMES_TOOL: FunctionDeclaration = {
 const CONTROL_PLAYER_TOOL: FunctionDeclaration = {
   name: "control_video_player",
   description:
-    "Control the user's YouTube player (seek to a relevant timestamp, pause, or resume). Use this when the user asks to jump to a topic, skip an ad, see a specific section, or when jumping directly to the exact moment answering their question is helpful.",
+    "Control the user's video player (seek to a relevant timestamp, pause, or resume). Use this when the user asks to jump to a topic, skip an ad, see a specific section, or when jumping directly to the exact moment answering their question is helpful.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -71,7 +73,7 @@ const CONTROL_PLAYER_TOOL: FunctionDeclaration = {
   },
 };
 
-function buildTranscriptContext(req: ChatRequestBody): string {
+function buildTranscriptContext(req: ChatRequestBody, canInspect: boolean): string {
   const lines = req.turns.map(
     (t) => `[${formatTimestamp(t.start)}-${formatTimestamp(t.end)}] ${t.speaker}: ${t.text}`
   );
@@ -97,7 +99,7 @@ function buildTranscriptContext(req: ChatRequestBody): string {
           .join("\n")}`
       : "";
 
-  return `You are an expert AI video companion embedded alongside a live YouTube video.
+  return `You are an expert AI video companion embedded alongside a video.
 
 Video Metadata:
 - Title: ${req.title}
@@ -111,9 +113,9 @@ How to answer:
 1. Ground your answers in the video's transcript AND visual frames whenever relevant, clearly citing timestamps like [03:42] or [03:42-04:10] so the user can click straight to that section ("This section [03:42] explains...").
 2. Combine the video's context with your OWN full world & engineering knowledge. If the video shows incomplete code, mentions an architecture, or skips implementation details and the user asks you to build it, explain it deeper, debug it, or extend it — write complete, working, production-ready code/explanations using your own knowledge built on top of what the video covers.
 3. VISUAL FRAME INSPECTION: ${
-    req.isDemo
-      ? "(Demo mode: live YouTube frame inspection is disabled in demo mode; answer using the demo transcript and your knowledge.)"
-      : "You have the `inspect_video_frames` tool which lets you directly watch high-resolution frames of any time window of this YouTube video! Call it proactively whenever the user asks about anything on screen (code, slides, charts, UI, visual steps, 'what is shown right now', or anything not explicit in speech)."
+    !canInspect
+      ? "Video frames are unavailable in this session. Use the transcript and explain this limitation when visual details are requested."
+      : "You have the `inspect_video_frames` tool which lets you directly watch high-resolution frames of any time window of this video! Call it proactively whenever the user asks about anything on screen (code, slides, charts, UI, visual steps, 'what is shown right now', or anything not explicit in speech)."
   }
 4. PLAYBACK TAKEOVER: You have the control_video_player tool. When the user asks to go to a section, skip ahead, or see a specific part — or when jumping the player to the exact section addressing their question is clearly helpful — call control_video_player with action="seek" and the exact second.
 5. Keep answers clear, well-structured (use Markdown and fenced code blocks when writing code), and concise without unnecessary fluff.
@@ -123,12 +125,12 @@ ${transcriptText}${adsSection}`;
 }
 
 /**
- * Runs a focused high-resolution Gemini visual inspection over [startSeconds, endSeconds] of the YouTube video.
+ * Runs a focused high-resolution Gemini visual inspection over [startSeconds, endSeconds] of the video.
  */
 async function executeFrameInspection(
   ai: GoogleGenAI,
   model: GeminiModelId,
-  videoId: string,
+  fileData: FileData,
   duration: number,
   rawArgs: Record<string, unknown>
 ): Promise<{ record: FrameInspectionRecord; observation: string }> {
@@ -150,8 +152,6 @@ async function executeFrameInspection(
   );
   const fps = Math.max(0.5, Math.min(3, Number.isFinite(rawFps) ? rawFps : 1.5));
 
-  const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
   const response = await ai.models.generateContent({
     model,
     contents: [
@@ -159,10 +159,7 @@ async function executeFrameInspection(
         role: "user",
         parts: [
           {
-            fileData: {
-              fileUri: youtubeUrl,
-              mimeType: "video/*",
-            },
+            fileData,
             videoMetadata: {
               startOffset: `${start}s`,
               endOffset: `${clampedEnd}s`,
@@ -246,7 +243,19 @@ export async function runVideoChatWithGemini(
   apiKey: string
 ): Promise<ChatResponseBody> {
   const ai = new GoogleGenAI({ apiKey });
-  const systemInstruction = buildTranscriptContext(req);
+  let fileData: FileData | undefined;
+  if (req.geminiFileName) {
+    const file = await ai.files.get({
+      name: req.geminiFileName,
+      config: { abortSignal: AbortSignal.timeout(8_000) },
+    }).catch(() => undefined);
+    if (file?.uri && file.state === FileState.ACTIVE && file.mimeType === "video/mp4") {
+      fileData = { fileUri: file.uri, mimeType: file.mimeType };
+    }
+  } else if (!req.isDemo) {
+    fileData = { fileUri: `https://www.youtube.com/watch?v=${req.videoId}`, mimeType: "video/*" };
+  }
+  const systemInstruction = buildTranscriptContext(req, Boolean(fileData));
 
   const contents: Content[] = [];
 
@@ -260,7 +269,7 @@ export async function runVideoChatWithGemini(
     });
   }
 
-  const userPrompt = req.forceInspectCurrentFrame && !req.isDemo
+  const userPrompt = req.forceInspectCurrentFrame && fileData
     ? `[User explicitly asked to visually inspect the video frames around the current playback timestamp ${formatTimestamp(req.currentTime)} (${Math.round(req.currentTime)}s). Call inspect_video_frames around this timestamp first.]\n\n${req.message}`
     : req.message;
 
@@ -269,9 +278,9 @@ export async function runVideoChatWithGemini(
     parts: [{ text: userPrompt }],
   });
 
-  const tools: FunctionDeclaration[] = req.isDemo
-    ? [CONTROL_PLAYER_TOOL]
-    : [INSPECT_FRAMES_TOOL, CONTROL_PLAYER_TOOL];
+  const tools: FunctionDeclaration[] = fileData
+    ? [INSPECT_FRAMES_TOOL, CONTROL_PLAYER_TOOL]
+    : [CONTROL_PLAYER_TOOL];
 
   const inspections: FrameInspectionRecord[] = [];
   const playerActions: PlayerAction[] = [];
@@ -319,7 +328,7 @@ export async function runVideoChatWithGemini(
         const callName = call.name || "";
         const args = (call.args || {}) as Record<string, unknown>;
 
-        if (callName === "inspect_video_frames" && !req.isDemo) {
+        if (callName === "inspect_video_frames" && fileData) {
           if (frameAttempts >= MAX_FRAME_ATTEMPTS) {
             responseParts.push({
               functionResponse: {
@@ -335,7 +344,7 @@ export async function runVideoChatWithGemini(
             const { record, observation } = await executeFrameInspection(
               ai,
               model,
-              req.videoId,
+              fileData,
               req.duration,
               args
             );

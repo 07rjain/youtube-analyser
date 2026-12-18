@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { limitRequests, readJsonObject } from "@/lib/api-request";
-import { downloadSocialVideo, DownloadError } from "@/lib/social-download";
+import { downloadSocialVideo, DownloadError, streamSocialMedia } from "@/lib/social-download";
 import { parseSocialVideo } from "@/lib/social-video";
 
 export const runtime = "nodejs";
@@ -25,12 +25,13 @@ export async function POST(request: Request) {
   if (limited) return limited;
 
   try {
-    const stream = await downloadSocialVideo(video, request.signal);
-    return new Response(stream, {
+    const file = await downloadSocialVideo(video, request.signal);
+    return new Response(streamSocialMedia(file, request.signal), {
       headers: {
         "Content-Type": "video/mp4",
         "Content-Disposition": `attachment; filename="${video.platform}-video.mp4"`,
         "Cache-Control": "private, no-store",
+        ...(file.hasAudio === undefined ? {} : { "X-Video-Audio": file.hasAudio ? "present" : "missing" }),
       },
     });
   } catch (error) {

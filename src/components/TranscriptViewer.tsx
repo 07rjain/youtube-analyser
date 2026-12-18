@@ -161,7 +161,7 @@ export function TranscriptViewer({
   };
 
   const buildMarkdown = () => {
-    const source = transcript.model === "demo" ? "TubeScript demo" : `https://www.youtube.com/watch?v=${transcript.videoId}`;
+    const source = transcript.model === "demo" ? "TubeScript demo" : transcript.socialSource?.url ?? `https://www.youtube.com/watch?v=${transcript.videoId}`;
     const header = `# ${transcript.title}\nChannel: ${transcript.channel}\nSource: ${source}\n\n`;
     const body = transcript.turns
       .map((turn) => {

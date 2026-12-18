@@ -1,4 +1,5 @@
-import { GoogleGenAI, MediaResolution, Type, type Schema } from "@google/genai";
+import { setTimeout as delay } from "node:timers/promises";
+import { GoogleGenAI, FileState, MediaResolution, Type, type FileData, type Schema } from "@google/genai";
 import type {
   GeminiModelId,
   SponsoredCategory,
@@ -8,7 +9,9 @@ import type {
   TranscriptTurn,
   TranscriptWord,
 } from "@/types/transcript";
-import { buildSpeakerSummaries, fetchVideoMetadata } from "./youtube";
+import { buildSpeakerSummaries, fetchVideoMetadata, type VideoMetadata } from "./youtube";
+import { PLATFORM_NAMES, type SocialVideo } from "./social-video";
+import type { SocialMediaFile } from "./social-download";
 
 interface GeminiSpeakerRaw {
   id: string;
@@ -136,7 +139,7 @@ const TRANSCRIPT_RESPONSE_SCHEMA: Schema = {
   required: ["transcriptMode", "speakers", "segments", "sponsoredSegments"],
 };
 
-const TRANSCRIPTION_PROMPT = `Analyze this YouTube video from beginning to end and produce a complete, tightly timed transcript PLUS sponsor/ad segment markers.
+const TRANSCRIPTION_PROMPT = `Analyze this video from beginning to end and produce a complete, tightly timed transcript PLUS sponsor/ad segment markers.
 
 Requirements:
 1. SPOKEN vs SILENT VIDEOS:
@@ -451,11 +454,69 @@ export async function transcribeYouTubeWithGemini(
   model: GeminiModelId,
   apiKey: string
 ): Promise<TranscriptResponse> {
+  return analyzeVideoWithGemini(
+    new GoogleGenAI({ apiKey }),
+    model,
+    videoId,
+    { fileUri: `https://www.youtube.com/watch?v=${videoId}`, mimeType: "video/*" },
+    fetchVideoMetadata(videoId),
+  );
+}
+
+export function isGeminiFileName(value: unknown): value is string {
+  return typeof value === "string" && /^files\/[a-z0-9-]{1,63}$/.test(value);
+}
+
+export async function transcribeSocialVideoWithGemini(
+  source: SocialVideo,
+  media: SocialMediaFile,
+  model: GeminiModelId,
+  apiKey: string,
+  requestSignal: AbortSignal,
+): Promise<TranscriptResponse> {
   const ai = new GoogleGenAI({ apiKey });
-  const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const readyDeadline = AbortSignal.timeout(85_000);
+  const signal = AbortSignal.any([requestSignal, readyDeadline]);
+  const platform = PLATFORM_NAMES[source.platform];
+  let file;
+  try {
+    file = await ai.files.upload({
+      file: media.path,
+      config: { mimeType: "video/mp4", displayName: `${platform} video`, abortSignal: signal },
+    });
+    const name = file.name;
+    if (isGeminiFileName(name)) {
+      while (file.state === FileState.PROCESSING) {
+        await delay(1500, undefined, { signal });
+        file = await ai.files.get({ name, config: { abortSignal: signal } });
+      }
+    }
+  } catch (error) {
+    if (!readyDeadline.aborted) throw classifyGeminiError(error);
+    throw new GeminiRequestError("Gemini took too long to prepare this video. Try a shorter clip.", "GEMINI_FILE_TIMEOUT", 504);
+  }
 
-  const metadataPromise = fetchVideoMetadata(videoId);
+  if (!isGeminiFileName(file.name) || !file.uri || file.state !== FileState.ACTIVE) {
+    throw new GeminiRequestError("Gemini could not process this MP4. Try another public video.", "GEMINI_FILE_UNAVAILABLE", 422);
+  }
 
+  const transcript = await analyzeVideoWithGemini(ai, model, file.name, { fileUri: file.uri, mimeType: "video/mp4" }, {
+    title: media.info.title?.trim() || `${platform} video`,
+    channel: media.info.uploader?.trim() || platform,
+    thumbnailUrl: "",
+    duration: media.info.duration,
+  }, AbortSignal.any([requestSignal, AbortSignal.timeout(145_000)]));
+  return { ...transcript, socialSource: { url: source.url.href, platform: source.platform, geminiFileName: file.name } };
+}
+
+async function analyzeVideoWithGemini(
+  ai: GoogleGenAI,
+  model: GeminiModelId,
+  videoId: string,
+  fileData: FileData,
+  metadata: (VideoMetadata & { duration?: number }) | Promise<VideoMetadata>,
+  signal?: AbortSignal,
+): Promise<TranscriptResponse> {
   let rawText = "";
   const MAX_RETRIES = 2;
 
@@ -468,10 +529,7 @@ export async function transcribeYouTubeWithGemini(
             role: "user",
             parts: [
               {
-                fileData: {
-                  fileUri: youtubeUrl,
-                  mimeType: "video/*",
-                },
+                fileData,
                 videoMetadata: {
                   fps: 0.5,
                 },
@@ -487,12 +545,16 @@ export async function transcribeYouTubeWithGemini(
           temperature: 0.1,
           responseMimeType: "application/json",
           responseSchema: TRANSCRIPT_RESPONSE_SCHEMA,
+          abortSignal: signal,
         },
       });
 
       rawText = response.text?.trim() || "";
       break;
     } catch (err) {
+      if (signal?.aborted) {
+        throw new GeminiRequestError("Gemini took too long to analyze this video. Try a shorter clip.", "GEMINI_ANALYSIS_TIMEOUT", 504);
+      }
       if (attempt < MAX_RETRIES && isTransientUnavailable(err)) {
         await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
         continue;
@@ -521,7 +583,7 @@ export async function transcribeYouTubeWithGemini(
     throw new GeminiRequestError("Gemini could not find dialogue or visual scenes in this video.", "GEMINI_NO_TRANSCRIPT", 422);
   }
 
-  const meta = await metadataPromise;
+  const meta: VideoMetadata & { duration?: number } = await metadata;
   const speakers = buildSpeakerSummaries(turns, speakerMeta);
   const sponsoredSegments = normalizeSponsoredSegments(parsed.sponsoredSegments);
   const transcriptMode: TranscriptMode =
@@ -532,7 +594,7 @@ export async function transcribeYouTubeWithGemini(
     sponsoredSegments.length > 0
       ? sponsoredSegments[sponsoredSegments.length - 1].end
       : 0;
-  const duration = Math.ceil(Math.max(lastTurnEnd, lastAdEnd));
+  const duration = meta.duration && meta.duration > 0 ? meta.duration : Math.ceil(Math.max(lastTurnEnd, lastAdEnd));
 
   return {
     videoId,

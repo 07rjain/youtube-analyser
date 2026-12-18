@@ -1,3 +1,5 @@
+import type { SocialPlatform } from "@/lib/social-video";
+
 export type GeminiModelId = string;
 
 export interface GeminiModelOption {
@@ -59,7 +61,14 @@ export interface SponsoredSegment {
   summary: string;
 }
 
+export interface SocialTranscriptSource {
+  url: string;
+  platform: SocialPlatform;
+  geminiFileName: string;
+}
+
 export interface TranscriptResponse {
+  socialSource?: SocialTranscriptSource;
   videoId: string;
   title: string;
   channel: string;
@@ -120,6 +129,7 @@ export interface ChatMessage {
 }
 
 export interface ChatRequestBody {
+  geminiFileName?: string;
   videoId: string;
   title: string;
   channel: string;

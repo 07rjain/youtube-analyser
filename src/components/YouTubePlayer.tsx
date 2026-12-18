@@ -78,6 +78,7 @@ interface YouTubePlayerProps {
   videoId: string;
   title: string;
   isDemo: boolean;
+  mediaUrl: string | null;
   duration?: number;
   activeSpeaker?: SpeakerInfo | null;
   activeWordId: string | null;
@@ -131,6 +132,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       videoId,
       title,
       isDemo,
+      mediaUrl,
       duration = 0,
       activeSpeaker,
       activeWordId,
@@ -155,9 +157,11 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     const [isPlaying, setIsPlaying] = useState(false);
     const [currentTime, setCurrentTime] = useState(0);
     const [totalDuration, setTotalDuration] = useState(duration);
-    const [playerReady, setPlayerReady] = useState(isDemo);
+    const useNativeVideo = isDemo || Boolean(mediaUrl);
+    const [playerReady, setPlayerReady] = useState(useNativeVideo);
+    const [mediaError, setMediaError] = useState(false);
 
-    const demoVideoRef = useRef<HTMLVideoElement>(null);
+    const nativeVideoRef = useRef<HTMLVideoElement>(null);
 
     useEffect(() => {
       if (duration > 0) setTotalDuration(duration);
@@ -172,8 +176,8 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     );
 
     useEffect(() => {
-      if (!isDemo || !isPlaying) return;
-      const video = demoVideoRef.current;
+      if (!useNativeVideo || !isPlaying) return;
+      const video = nativeVideoRef.current;
       if (!video) return;
 
       let frameId: number;
@@ -183,7 +187,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       };
       frameId = requestAnimationFrame(tick);
       return () => cancelAnimationFrame(frameId);
-    }, [isDemo, isPlaying, emitTime]);
+    }, [useNativeVideo, isPlaying, emitTime]);
 
     const updatePlayState = (playing: boolean) => {
       setIsPlaying(playing);
@@ -192,7 +196,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     // Real YouTube IFrame Player lifecycle
     useEffect(() => {
-      if (isDemo) return;
+      if (useNativeVideo) return;
       let cancelled = false;
       setPlayerReady(false);
       setIsPlaying(false);
@@ -284,19 +288,19 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           playerRef.current = null;
         }
       };
-    }, [videoId, isDemo, emitTime, onPlayStateChange]);
+    }, [videoId, useNativeVideo, emitTime, onPlayStateChange]);
 
     useEffect(() => {
-      if (!playerReady || isDemo) return;
+      if (!playerReady || useNativeVideo) return;
       if (muted) playerRef.current?.mute();
       else playerRef.current?.unMute();
-    }, [isDemo, muted, playerReady]);
+    }, [useNativeVideo, muted, playerReady]);
 
     const seekTo = useCallback(
       (seconds: number, autoPlay = true) => {
         const clamped = Math.max(0, Math.min(seconds, totalDuration || seconds));
-        if (isDemo) {
-          const video = demoVideoRef.current;
+        if (useNativeVideo) {
+          const video = nativeVideoRef.current;
           if (!video) return;
           video.currentTime = clamped;
           emitTime(clamped);
@@ -310,25 +314,25 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         emitTime(clamped);
         if (autoPlay) p.playVideo();
       },
-      [isDemo, totalDuration, emitTime]
+      [useNativeVideo, totalDuration, emitTime]
     );
 
     const play = useCallback(() => {
-      if (isDemo) {
-        const video = demoVideoRef.current;
+      if (useNativeVideo) {
+        const video = nativeVideoRef.current;
         if (video) void video.play().catch(() => undefined);
         return;
       }
       playerRef.current?.playVideo();
-    }, [isDemo]);
+    }, [useNativeVideo]);
 
     const pause = useCallback(() => {
-      if (isDemo) {
-        demoVideoRef.current?.pause();
+      if (useNativeVideo) {
+        nativeVideoRef.current?.pause();
         return;
       }
       playerRef.current?.pauseVideo();
-    }, [isDemo]);
+    }, [useNativeVideo]);
 
     const togglePlay = useCallback(() => {
       if (isPlaying) pause();
@@ -337,24 +341,24 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     const skip = useCallback(
       (deltaSeconds: number) => {
-        const base = isDemo
-          ? demoVideoRef.current?.currentTime ?? currentTime
+        const base = useNativeVideo
+          ? nativeVideoRef.current?.currentTime ?? currentTime
           : playerRef.current?.getCurrentTime?.() ?? currentTime;
         seekTo(base + deltaSeconds, isPlaying);
       },
-      [isDemo, currentTime, isPlaying, seekTo]
+      [useNativeVideo, currentTime, isPlaying, seekTo]
     );
 
     const handleRateChange = useCallback(
       (rate: number) => {
         onPlaybackRateChange(rate);
-        if (isDemo) {
-          if (demoVideoRef.current) demoVideoRef.current.playbackRate = rate;
+        if (useNativeVideo) {
+          if (nativeVideoRef.current) nativeVideoRef.current.playbackRate = rate;
           return;
         }
         playerRef.current?.setPlaybackRate?.(rate);
       },
-      [isDemo, onPlaybackRateChange]
+      [useNativeVideo, onPlaybackRateChange]
     );
 
     useImperativeHandle(
@@ -382,27 +386,30 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     return (
       <div className="player-card overflow-hidden rounded-[16px] border border-line bg-surface">
         <div className={`player-stage relative aspect-video w-full bg-black ${isDemo ? "demo-frame" : ""}`}>
-          {isDemo ? (
+          {useNativeVideo ? (
             <div className="demo-stage">
               <video
-                ref={demoVideoRef}
-                src="/interview-demo.mp4"
-                poster="/interview-demo.jpg"
+                ref={nativeVideoRef}
+                src={mediaUrl ?? "/interview-demo.mp4"}
+                poster={isDemo ? "/interview-demo.jpg" : undefined}
                 preload="metadata"
                 muted={muted}
                 playsInline
-                aria-label="Interview questions demo"
-                className="absolute inset-0 h-full w-full object-cover"
+                aria-label={title}
+                className={`absolute inset-0 h-full w-full ${isDemo ? "object-cover" : "object-contain"}`}
+                onError={() => { setMediaError(true); setPlayerReady(false); }}
                 onPlay={() => updatePlayState(true)}
                 onPause={() => updatePlayState(false)}
                 onEnded={() => updatePlayState(false)}
                 onTimeUpdate={(event) => emitTime(event.currentTarget.currentTime)}
                 onLoadedMetadata={(event) => setTotalDuration(event.currentTarget.duration)}
               />
-              <span className="demo-badge absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-xs font-semibold text-white sm:top-4 sm:left-4">
+              {isDemo && <span className="demo-badge absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-xs font-semibold text-white sm:top-4 sm:left-4">
                 <AudioLines size={14} aria-hidden="true" /> Demo video
-              </span>
-              <div className="demo-caption relative flex min-w-0 flex-col items-center gap-2 text-center">
+              </span>}
+              {mediaError ? (
+                <p role="status" className="relative rounded-md bg-black px-3 py-2 text-sm">This browser couldn’t play the video. Open the original post to watch it.</p>
+              ) : <div className="demo-caption relative flex min-w-0 flex-col items-center gap-2 text-center">
                 {activeSpeaker && showCaptions && (
                   <span className="rounded-md bg-black/75 px-2 py-1 text-sm font-bold text-white">{activeSpeaker.label}</span>
                 )}
@@ -417,10 +424,10 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
                 ) : !isPlaying ? (
                   <button type="button" onClick={togglePlay} className="inline-flex min-h-11 items-center gap-2 rounded-full bg-white px-4 py-2.5 text-sm font-bold text-ink hover:bg-accent-soft">
                     {isPlaying ? <Pause size={17} fill="currentColor" aria-hidden="true" /> : <Play size={16} fill="currentColor" aria-hidden="true" />}
-                    {isPlaying ? "Pause demo" : "Play demo"}
+                    {isDemo ? "Play demo" : "Play video"}
                   </button>
                 ) : null}
-              </div>
+              </div>}
             </div>
           ) : (
             <>
@@ -499,14 +506,14 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           </div>
 
           <div className="player-speed ml-auto flex min-w-0 items-center gap-2">
-            {activeSpeaker && activeTheme && !isDemo && (
+            {activeSpeaker && activeTheme && !useNativeVideo && (
               <span className={`flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold ${activeTheme.badgeBg} ${activeTheme.badgeText}`}>
                 <Volume2 className="size-3.5 shrink-0" aria-hidden="true" />
                 <span className="max-w-28 truncate">{activeSpeaker.label}</span>
               </span>
             )}
 
-            {isDemo && (
+            {useNativeVideo && (
               <button type="button" className="button-plain player-captions" aria-label="Show captions" aria-pressed={showCaptions}
                 title={showCaptions ? "Hide captions" : "Show captions"} onClick={onToggleCaptions}>
                 <span className="font-mono text-xs font-bold" aria-hidden="true">CC</span>

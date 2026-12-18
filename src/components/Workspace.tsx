@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -114,11 +113,11 @@ function findActiveIndices(
 }
 
 export function Workspace() {
-  const router = useRouter();
   const videoOptionsRef = useRef<HTMLDialogElement>(null);
   const sheetDragStart = useRef<number | null>(null);
   const videoHeadingRef = useRef<HTMLHeadingElement>(null);
   const chatController = useRef<AbortController | null>(null);
+  const analysisController = useRef<AbortController | null>(null);
   const playerRef = useRef<YouTubePlayerHandle | null>(null);
   const workspaceGridRef = useRef<HTMLDivElement>(null);
   const searchAnchorRef = useRef<HTMLDivElement>(null);
@@ -130,6 +129,13 @@ export function Workspace() {
   const [error, setError] = useState<string | null>(null);
   const [missingKeyError, setMissingKeyError] = useState(false);
   const [transcript, setTranscript] = useState<TranscriptResponse | null>(null);
+  const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => { if (mediaUrl) URL.revokeObjectURL(mediaUrl); };
+  }, [mediaUrl]);
+
+  useEffect(() => () => analysisController.current?.abort(), []);
 
   // Playback sync
   const [currentTime, setCurrentTime] = useState(0);
@@ -298,28 +304,26 @@ export function Workspace() {
       demo?: boolean;
       forceRefresh?: boolean;
     }) => {
+      if (analysisController.current) return;
       const isDemo = Boolean(opts?.demo);
       const targetUrl = opts?.overrideUrl !== undefined ? opts.overrideUrl : url;
 
       if (!isDemo && !targetUrl.trim()) {
-        setError("Paste a public YouTube URL to transcribe.");
+        setError("Paste a public video link to transcribe.");
         setMissingKeyError(false);
         return;
       }
 
       const socialVideo = !isDemo && parseSocialVideo(targetUrl);
-      if (socialVideo) {
-        router.push(`/download#${encodeURIComponent(socialVideo.url.href)}`);
-        return;
-      }
-
       if (!isDemo && !hasGeminiKey) {
         setApiKeyModalOpen(true);
         setMissingKeyError(true);
-        setError("Add your Gemini API key to transcribe YouTube videos.");
+        setError("Add your Gemini API key to transcribe videos.");
         return;
       }
 
+      const controller = new AbortController();
+      analysisController.current = controller;
       setLoading(true);
       setError(null);
       setMissingKeyError(false);
@@ -327,7 +331,11 @@ export function Workspace() {
       try {
         const res = await fetch("/api/transcript", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: socialVideo ? "multipart/form-data" : "application/json",
+          },
           body: JSON.stringify({
             url: isDemo ? undefined : targetUrl,
             model,
@@ -337,10 +345,21 @@ export function Workspace() {
           }),
         });
 
-        const data = (await res.json()) as TranscriptResponse & {
-          error?: string;
-          code?: string;
-        };
+        let media: Blob | null = null;
+        let data: TranscriptResponse & { error?: string; code?: string };
+        if (res.ok && socialVideo) {
+          const form = await res.formData();
+          const json = form.get("transcript");
+          const video = form.get("video");
+          if (typeof json !== "string" || !(video instanceof Blob) || video.type !== "video/mp4" || video.size < 8) {
+            throw new Error("The video or transcript could not be loaded. Try again.");
+          }
+          data = JSON.parse(json);
+          media = video;
+        } else {
+          data = await res.json();
+        }
+        if (controller.signal.aborted) return;
 
         if (!res.ok) {
           if (data.code === "MISSING_API_KEY") {
@@ -353,6 +372,7 @@ export function Workspace() {
         chatController.current?.abort();
         chatController.current = null;
         setChatLoading(false);
+        setMediaUrl(media ? URL.createObjectURL(media) : null);
         setTranscript(data);
         setSpeakerRenames({});
         setFilteredSpeakerId(null);
@@ -365,14 +385,17 @@ export function Workspace() {
         setIsPlaying(false);
         setPlaybackRate(1);
       } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Could not transcribe video."
-        );
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : "Could not transcribe video.");
+        }
       } finally {
-        setLoading(false);
+        if (analysisController.current === controller) {
+          analysisController.current = null;
+          setLoading(false);
+        }
       }
     },
-    [url, model, hasGeminiKey, geminiApiKey, router]
+    [url, model, hasGeminiKey, geminiApiKey]
   );
 
   useEffect(() => {
@@ -522,6 +545,7 @@ export function Workspace() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             videoId: transcript.videoId,
+            geminiFileName: transcript.socialSource?.geminiFileName,
             title: transcript.title,
             channel: transcript.channel,
             duration: transcript.duration,
@@ -666,6 +690,10 @@ export function Workspace() {
   };
 
   const goHome = () => {
+    analysisController.current?.abort();
+    analysisController.current = null;
+    setLoading(false);
+    setMediaUrl(null);
     chatController.current?.abort();
     chatController.current = null;
     setChatLoading(false);
@@ -677,6 +705,7 @@ export function Workspace() {
 
   const showDemo = () => void runTranscribe({ demo: true });
   const isDemo = transcript?.model === "demo";
+  const sourceUrl = transcript?.socialSource?.url ?? `https://www.youtube.com/watch?v=${transcript?.videoId}`;
 
   const videoOptions = transcript && (
     <div className="video-options-grid grid gap-3">
@@ -761,7 +790,7 @@ export function Workspace() {
           <div className="landing-grid mx-auto grid max-w-6xl items-center gap-8 py-3 min-[960px]:grid-cols-[1.05fr_1fr] min-[960px]:gap-16">
             <section aria-labelledby="landing-title" className="max-w-[550px]">
               <h1 id="landing-title" className="font-[family-name:var(--font-display)] text-[clamp(2.65rem,5.7vw,5.1rem)] leading-[0.98] font-bold tracking-[-0.035em]">
-                YouTube,<br /> at your pace.
+                Video,<br /> at your pace.
               </h1>
               <p className="mt-5 max-w-[410px] text-base leading-relaxed text-muted sm:text-lg">
                 Read a synced transcript, skip sponsor breaks, and ask questions with timestamped answers.
@@ -771,7 +800,7 @@ export function Workspace() {
               </div>
               {!hasGeminiKey && (
                 <p className="mt-2.5 text-sm leading-relaxed text-muted">
-                  Transcribing a YouTube video requires a <button type="button" className="rounded-sm font-bold text-accent underline underline-offset-2" onClick={() => setApiKeyModalOpen(true)}>Gemini key</button>.
+                  Transcribing a video requires a <button type="button" className="rounded-sm font-bold text-accent underline underline-offset-2" onClick={() => setApiKeyModalOpen(true)}>Gemini key</button>.
                 </p>
               )}
               <button type="button" className="button-quiet demo-action mt-4" onClick={showDemo} disabled={loading}>
@@ -782,7 +811,7 @@ export function Workspace() {
             <div className="landing-help">
               <details>
                 <summary>Which videos work?</summary>
-                <p>Use a public YouTube link. For videos without speech, TubeScript shows a timestamped scene log.</p>
+                <p>Use a public YouTube, Facebook, Instagram, X, or TikTok video link. For videos without speech, TubeScript shows a timestamped scene log. Social clips are uploaded to Gemini for analysis.</p>
               </details>
               <details>
                 <summary>Where is my Gemini key saved?</summary>
@@ -801,11 +830,16 @@ export function Workspace() {
                 </div>
                 {!isDemo && (
                   <div className="flex shrink-0">
+                    {mediaUrl && transcript.socialSource && (
+                      <a className="button-plain" href={mediaUrl} download={`${transcript.socialSource.platform}-video.mp4`} aria-label="Download MP4" title="Download MP4">
+                        <Download size={17} aria-hidden="true" />
+                      </a>
+                    )}
                     <button className="button-plain" type="button" title="Refresh transcript" aria-label="Refresh transcript" disabled={loading}
-                      onClick={() => void runTranscribe({ overrideUrl: transcript.videoId, forceRefresh: true })}>
+                      onClick={() => void runTranscribe({ overrideUrl: sourceUrl, forceRefresh: true })}>
                       <RefreshCw size={17} aria-hidden="true" />
                     </button>
-                    <a className="button-plain" href={`https://www.youtube.com/watch?v=${transcript.videoId}`} target="_blank" rel="noreferrer" aria-label="Open on YouTube" title="Open on YouTube">
+                    <a className="button-plain" href={sourceUrl} target="_blank" rel="noreferrer" aria-label="Open original video" title="Open original video">
                       <ExternalLink size={17} aria-hidden="true" />
                     </a>
                   </div>
@@ -818,6 +852,7 @@ export function Workspace() {
                 videoId={transcript.videoId}
                 title={transcript.title}
                 isDemo={isDemo}
+                mediaUrl={mediaUrl}
                 duration={transcript.duration}
                 activeSpeaker={activeSpeaker}
                 activeWordId={active.wordId}

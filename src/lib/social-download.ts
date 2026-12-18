@@ -1,6 +1,9 @@
-import { spawn } from "node:child_process";
-import { access, constants } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { constants, createReadStream, readdirSync, statSync } from "node:fs";
+import { access, mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { parseSocialVideo, type SocialPlatform, type SocialVideo } from "./social-video";
 
 const MAX_BYTES = 64 * 1024 * 1024;
@@ -59,23 +62,47 @@ function downloadFailure(stderr: string, timedOut: boolean): DownloadError {
   return new DownloadError("Could not download this video right now. Check the link or try again later.", 502);
 }
 
-export async function downloadSocialVideo(video: SocialVideo, requestSignal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+const FORMATS = [
+  "bv[ext=mp4][protocol=https]+ba[ext=m4a][protocol=https]",
+  "b[ext=mp4][protocol=https][acodec!=none]",
+  "bv[ext=mp4][protocol=https]+ba[ext=mp4][protocol=https]",
+  "b[ext=mp4][protocol=https]",
+  "bv[ext=mp4][protocol=https]",
+].join("/");
+
+interface MediaInfo {
+  title?: string;
+  uploader?: string;
+  duration?: number;
+}
+
+export interface SocialMediaFile {
+  path: string;
+  info: MediaInfo;
+  hasAudio?: boolean;
+  dispose: () => Promise<void>;
+}
+
+export async function downloadSocialVideo(video: SocialVideo, requestSignal: AbortSignal): Promise<SocialMediaFile> {
   if (activeDownloads >= MAX_ACTIVE) throw new DownloadError("Downloads are busy. Try again shortly.", 503);
 
   activeDownloads++;
   const timeout = AbortSignal.timeout(48_000);
-  const controller = new AbortController();
-  const signal = AbortSignal.any([requestSignal, timeout, controller.signal]);
-  let releaseOnExit = false;
+  const sizeLimit = new AbortController();
+  const signal = AbortSignal.any([requestSignal, timeout, sizeLimit.signal]);
+  let directory: string | undefined;
+  let keepFile = false;
 
   try {
     const source = video.short ? await resolveShortLink(video, signal) : video;
-    const bundled = path.join(process.cwd(), ".cache", "downloader", "yt-dlp");
-    const executable = process.env.VERCEL === "1"
-      ? bundled
-      : process.env.YTDLP_PATH || (await access(bundled, constants.X_OK).then(() => bundled, () => "yt-dlp"));
+    const bundled = path.join(process.cwd(), ".cache", "downloader");
+    const executable = await findExecutable(bundled, "yt-dlp", process.env.YTDLP_PATH);
+    const ffmpeg = await findExecutable(bundled, "ffmpeg", process.env.FFMPEG_PATH);
+    const workDir = directory = await mkdtemp(path.join(tmpdir(), "tubescript-"));
+    const output = path.join(workDir, "video.mp4");
 
-    const child = spawn(executable, [
+    const detached = process.platform !== "win32";
+    const child = spawn(/* turbopackIgnore: true */ executable, [
       "--ignore-config", "--no-plugin-dirs", "--no-js-runtimes", "--no-remote-components",
       "--no-cache-dir", "--no-cookies-from-browser", "--no-cookies",
       "--no-playlist", "--playlist-items", "1",
@@ -83,86 +110,148 @@ export async function downloadSocialVideo(video: SocialVideo, requestSignal: Abo
       "--no-warnings", "--no-progress", "--socket-timeout", "10",
       "--retries", "0", "--extractor-retries", "0",
       "--max-filesize", String(MAX_BYTES),
-      "--format", "b[ext=mp4][protocol=https]",
-      "--format-sort", "res:1080,vcodec:h264",
-      "--output", "-", "--", source.url.href,
+      "--format", FORMATS,
+      "--format-sort", "codec:h264:aac,res:1080",
+      "--merge-output-format", "mp4",
+      ...(ffmpeg === "ffmpeg" ? [] : ["--ffmpeg-location", ffmpeg]),
+      "--print", "after_move:%(.{title,uploader,duration})j",
+      "--output", output, "--", source.url.href,
     ], {
-      signal,
+      detached,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         NODE_ENV: process.env.NODE_ENV,
         PATH: process.env.PATH,
-        HOME: "/tmp",
-        TMPDIR: "/tmp",
+        HOME: tmpdir(),
+        TMPDIR: workDir,
       },
     });
 
-    releaseOnExit = true;
     let stderr = "";
-    let spawnError: NodeJS.ErrnoException | undefined;
+    let metadata = "";
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = (stderr + chunk).slice(-4096);
     });
-    child.on("error", (error: NodeJS.ErrnoException) => {
-      spawnError = error;
-    });
-    const exit = new Promise<number | null>((resolve) => {
-      child.once("close", (code) => {
-        activeDownloads--;
-        resolve(code);
-      });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      metadata = (metadata + chunk).slice(-16_384);
     });
 
-    const chunks = child.stdout[Symbol.asyncIterator]();
-    let first = Buffer.alloc(0);
-    while (first.length < 8) {
-      const chunk = await chunks.next();
-      if (chunk.done) break;
-      first = Buffer.concat([first, chunk.value]);
-    }
-
-    if (first.length < 8) {
-      await exit;
-      if (spawnError && ["ENOENT", "EACCES", "ENOEXEC"].includes(spawnError.code ?? "")) {
-        throw new DownloadError("The download service is unavailable.", 503);
-      }
-      throw downloadFailure(stderr, timeout.aborted);
-    }
-    if (first.toString("ascii", 4, 8) !== "ftyp") {
-      throw new DownloadError("The platform did not return a playable MP4.", 422);
-    }
-
-    let total = first.length;
-    return new ReadableStream<Uint8Array>({
-      start(stream) {
-        stream.enqueue(first);
-      },
-      async pull(stream) {
-        try {
-          const chunk = await chunks.next();
-          if (chunk.done) {
-            const code = await exit;
-            if (code !== 0 || signal.aborted) throw downloadFailure(stderr, timeout.aborted);
-            stream.close();
-            return;
-          }
-          total += chunk.value.length;
-          if (total > MAX_BYTES) throw new DownloadError("This video exceeds the 64 MB download limit.", 413);
-          stream.enqueue(chunk.value);
-        } catch (error) {
-          controller.abort();
-          stream.error(error);
+    // yt-dlp may write both input tracks and a second copy while FFmpeg muxes.
+    // The final MP4 has its own exact byte limit below.
+    const checkSize = setInterval(() => {
+      let total = 0;
+      for (const file of readdirSync(workDir)) {
+        const size = statSync(path.join(workDir, file), { throwIfNoEntry: false })?.size ?? 0;
+        total += size;
+        if (size > MAX_BYTES || total > 2 * MAX_BYTES) {
+          sizeLimit.abort();
+          break;
         }
-      },
-      cancel() {
-        controller.abort();
-      },
+      }
+    }, 250);
+
+    const abort = () => {
+      // Cancel the entire process group so FFmpeg cannot outlive this request.
+      if (detached && child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+    };
+    let failedToStart = false;
+    child.once("error", () => { failedToStart = true; });
+    const exit = new Promise<number | null>((resolve) => child.once("close", resolve));
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+
+    const code = await exit;
+    clearInterval(checkSize);
+    signal.removeEventListener("abort", abort);
+
+    if (failedToStart) throw new DownloadError("The download service is unavailable.", 503);
+    if (sizeLimit.signal.aborted) throw downloadFailure("max-filesize", false);
+    if (code !== 0 || signal.aborted) throw downloadFailure(stderr, timeout.aborted);
+
+    const file = await open(output, "r").catch(() => {
+      throw downloadFailure(stderr, timeout.aborted);
     });
+    try {
+      if ((await file.stat()).size > MAX_BYTES) throw downloadFailure("max-filesize", false);
+      const header = Buffer.alloc(8);
+      await file.read(header);
+      if (header.toString("ascii", 4, 8) !== "ftyp") {
+        throw new DownloadError("The platform did not return a playable MP4.", 422);
+      }
+    } finally {
+      await file.close();
+    }
+
+    let info: MediaInfo = {};
+    try {
+      const data = JSON.parse(metadata.trim());
+      info = {
+        title: typeof data?.title === "string" ? data.title : undefined,
+        uploader: typeof data?.uploader === "string" ? data.uploader : undefined,
+        duration: typeof data?.duration === "number" && Number.isFinite(data.duration) ? data.duration : undefined,
+      };
+    } catch {
+      // A playable file can still be returned without the post metadata.
+    }
+    const hasAudio = await checkAudioTrack(ffmpeg, output, signal);
+    keepFile = true;
+    let cleanup: Promise<void> | undefined;
+    return {
+      path: output, info, hasAudio,
+      dispose: () => cleanup ??= rm(workDir, { recursive: true, force: true }).finally(() => { activeDownloads--; }),
+    };
   } catch (error) {
-    controller.abort();
     if (error instanceof DownloadError) throw error;
     throw downloadFailure("", timeout.aborted);
   } finally {
-    if (!releaseOnExit) activeDownloads--;
+    if (!keepFile) {
+      activeDownloads--;
+      if (directory) await rm(directory, { recursive: true, force: true });
+    }
   }
+}
+
+function checkAudioTrack(ffmpeg: string, file: string, signal: AbortSignal): Promise<boolean | undefined> {
+  return new Promise((resolve) => {
+    execFile(/* turbopackIgnore: true */ ffmpeg, [
+      "-nostdin", "-v", "error", "-i", file, "-map", "0:a:0", "-c", "copy", "-t", "0", "-f", "null", "-",
+    ], { signal, timeout: 2000, maxBuffer: 4096 }, (error, _, stderr) => {
+      if (!error) resolve(true);
+      else resolve(/matches no streams/.test(stderr) ? false : undefined);
+    });
+  });
+}
+
+export function streamSocialMedia(file: SocialMediaFile, signal: AbortSignal, envelope?: { header: string; footer: string }) {
+  const stream = envelope ? Readable.from((async function* () {
+    yield Buffer.from(envelope.header);
+    yield* createReadStream(file.path, { signal });
+    yield Buffer.from(envelope.footer);
+  })(), { objectMode: false }) : createReadStream(file.path, { signal });
+
+  stream.once("close", () => {
+    void file.dispose().catch(() => console.error("[social-media] TEMP_CLEANUP_FAILED"));
+  });
+  return Readable.toWeb(stream, {
+    strategy: { highWaterMark: 128 * 1024, size: (chunk: Uint8Array) => chunk.byteLength },
+  }) as ReadableStream<Uint8Array>;
+}
+
+async function findExecutable(directory: string, name: string, configuredPath?: string) {
+  const bundled = path.join(directory, name);
+  if (process.env.VERCEL === "1") {
+    await access(bundled, constants.X_OK).catch(() => {
+      throw new DownloadError("The download service is unavailable.", 503);
+    });
+    return bundled;
+  }
+  return configuredPath || await access(bundled, constants.X_OK).then(() => bundled, () => name);
 }

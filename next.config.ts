@@ -2,7 +2,10 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
-  outputFileTracingIncludes: { "/api/download": ["./.cache/downloader/yt-dlp"] },
+  outputFileTracingIncludes: {
+    "/api/download": ["./.cache/downloader/yt-dlp", "./.cache/downloader/ffmpeg"],
+    "/api/transcript": ["./.cache/downloader/yt-dlp", "./.cache/downloader/ffmpeg"],
+  },
   headers() {
     return [
       {

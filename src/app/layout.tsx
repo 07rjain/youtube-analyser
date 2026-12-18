@@ -20,8 +20,8 @@ const jetbrainsMono = JetBrains_Mono({
   display: "swap",
 });
 
-const title = "TubeScript — YouTube, at your pace";
-const description = "Read a synced YouTube transcript, skip sponsor breaks, and ask questions with timestamped answers.";
+const title = "TubeScript — Video, at your pace";
+const description = "Read synced transcripts for YouTube and social videos, skip sponsor breaks, and ask questions with timestamped answers.";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://ytanalyzer.subdomain.wtf"),

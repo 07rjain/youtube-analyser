@@ -26,10 +26,10 @@ export function UrlInputBar({ url, loading, onUrlChange, onSubmit }: UrlInputBar
           autoComplete="off"
           autoCapitalize="none"
           spellCheck={false}
-          aria-label="YouTube link"
+          aria-label="Video link"
           value={url}
           onChange={(event) => onUrlChange(event.target.value)}
-          placeholder="Paste a YouTube link"
+          placeholder="Paste a video link"
           className="w-full rounded-lg py-3.5 pr-2 pl-10 text-base outline-none placeholder:text-muted"
         />
       </div>

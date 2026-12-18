@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { isJsonObject, limitRequests, missingGeminiKey, readJsonObject, requestGeminiKey } from "@/lib/api-request";
-import { geminiErrorResponse } from "@/lib/gemini";
+import { geminiErrorResponse, isGeminiFileName } from "@/lib/gemini";
 import { DEFAULT_MODEL_ID, isValidGeminiModelId } from "@/lib/models";
 import { runVideoChatWithGemini } from "@/lib/video-chat";
 import type { ChatRequestBody } from "@/types/transcript";
@@ -26,7 +26,9 @@ function isChatRequest(body: unknown): body is ChatRequestBody {
   if (!isJsonObject(body)) return false;
   return typeof body.message === "string" && body.message.trim().length > 0 && body.message.length <= 8_000 &&
     typeof body.videoId === "string" &&
-    (/^[a-zA-Z0-9_-]{11}$/.test(body.videoId) || (body.isDemo === true && body.videoId === "demo-conversation")) &&
+    (body.geminiFileName === undefined
+      ? /^[a-zA-Z0-9_-]{11}$/.test(body.videoId) || (body.isDemo === true && body.videoId === "demo-conversation")
+      : isGeminiFileName(body.geminiFileName) && body.videoId === body.geminiFileName && body.isDemo !== true) &&
     typeof body.title === "string" && typeof body.channel === "string" &&
     isTime(body.duration) && isTime(body.currentTime) && typeof body.isPlaying === "boolean" &&
     Array.isArray(body.turns) && body.turns.length <= 24_000 &&

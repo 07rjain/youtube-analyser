@@ -68,7 +68,9 @@ export function VideoDownloadForm() {
       document.body.append(link);
       link.click();
       link.remove();
-      setMessage("The MP4 is ready. Check your browser’s downloads.");
+      setMessage(response.headers.get("X-Video-Audio") === "missing"
+        ? "The MP4 is ready. The public post provided no audio track."
+        : "The MP4 is ready. Check your browser’s downloads.");
     } catch (problem) {
       if (controller.signal.aborted) {
         setMessage("Download cancelled.");
