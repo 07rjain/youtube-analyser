@@ -8,15 +8,18 @@ import {
   Code2,
   Copy,
   Eye,
+  ListVideo,
   Loader2,
   Pause,
   Play,
   Send,
+  Square,
   Trash2,
 } from "lucide-react";
+import { formatClipDuration, totalClipsDuration } from "@/lib/clip-reel";
 import { DEMO_QUESTIONS } from "@/lib/demo";
 import { formatTimestamp } from "@/lib/youtube";
-import type { ChatMessage, PlayerAction } from "@/types/transcript";
+import type { ChatMessage, PlayerAction, VideoClip } from "@/types/transcript";
 
 interface VideoChatPanelProps {
   messages: ChatMessage[];
@@ -28,6 +31,11 @@ interface VideoChatPanelProps {
   onDemoQuestion: (question: string) => void;
   autoControlPlayer: boolean;
   onToggleAutoControl: () => void;
+  activeReelMessageId: string | null;
+  activeReelIndex: number;
+  activeReelStatus: "active" | "completed" | null;
+  onPlayClips: (clips: VideoClip[], opts?: { messageId?: string; reason?: string }) => void;
+  onStopClips: () => void;
   onSendMessage: (message: string, opts?: { forceInspectCurrentFrame?: boolean }) => void;
   onClearChat: () => void;
   onSeekTo: (seconds: number, autoPlay?: boolean) => void;
@@ -267,6 +275,11 @@ export function VideoChatPanel({
   onDemoQuestion,
   autoControlPlayer,
   onToggleAutoControl,
+  activeReelMessageId,
+  activeReelIndex,
+  activeReelStatus,
+  onPlayClips,
+  onStopClips,
   onSendMessage,
   onClearChat,
   onSeekTo,
@@ -383,21 +396,31 @@ export function VideoChatPanel({
                           <button
                             key={`act_${idx}`}
                             type="button"
-                            onClick={() => onExecuteAction(act)}
+                            onClick={() => {
+                              if (act.type === "play_clips" && act.clips?.length) {
+                                onPlayClips(act.clips, { messageId: msg.id, reason: act.reason });
+                              } else {
+                                onExecuteAction(act);
+                              }
+                            }}
                             title={act.reason || "Run player action"}
                             className="inline-flex items-center gap-1.5 rounded-full border border-line bg-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent hover:underline"
                           >
                             {act.type === "pause" ? (
                               <Pause className="h-3 w-3" />
+                            ) : act.type === "play_clips" ? (
+                              <ListVideo className="h-3 w-3" />
                             ) : (
                               <Play className="h-3 w-3" />
                             )}
-                            {act.type === "seek" &&
-                            typeof act.seconds === "number"
-                              ? `Jumped to ${formatTimestamp(act.seconds)}`
-                              : act.type === "pause"
-                                ? "Paused player"
-                                : "Resumed player"}
+                            {act.type === "play_clips" && act.clips?.length
+                              ? `Queued ${act.clips.length} ${act.clips.length === 1 ? "clip" : "clips"} · ${formatClipDuration(totalClipsDuration(act.clips))}`
+                              : act.type === "seek" &&
+                                  typeof act.seconds === "number"
+                                ? `Jumped to ${formatTimestamp(act.seconds)}`
+                                : act.type === "pause"
+                                  ? "Paused player"
+                                  : "Resumed player"}
                           </button>
                         ))}
                       </div>
@@ -408,22 +431,63 @@ export function VideoChatPanel({
                       onSeekTo={(sec) => onSeekTo(sec, true)}
                     />
 
-                    {/* Clickable Referenced Timestamp Pills */}
-                    {msg.citations && msg.citations.length > 0 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5">
-                        <span className="text-xs font-semibold text-muted">
-                          Jump to:
-                        </span>
-                        {msg.citations.map((c, ci) => (
-                          <button
-                            key={ci}
-                            type="button"
-                            onClick={() => onSeekTo(c.start, true)}
-                            className="inline-flex min-h-8 items-center gap-1.5 rounded-md bg-accent-soft px-2 py-1.5 font-mono text-xs text-accent hover:underline"
-                          >
-                            <Play size={11} fill="currentColor" aria-hidden="true" /> {c.label}
-                          </button>
-                        ))}
+                    {/* Auto-play Clips Action & Clickable Referenced Timestamp Pills */}
+                    {((msg.clips && msg.clips.length > 0) ||
+                      (msg.citations && msg.citations.length > 0)) && (
+                      <div className="mt-3 space-y-2 border-t border-line pt-2.5">
+                        {msg.clips && msg.clips.length > 0 && (() => {
+                          const isPlayingThisReel =
+                            activeReelMessageId === msg.id && activeReelStatus === "active";
+                          const reelDur = formatClipDuration(totalClipsDuration(msg.clips));
+                          return (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {isPlayingThisReel ? (
+                                <>
+                                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-2.5 py-1.5 text-xs font-bold text-white">
+                                    <ListVideo size={13} aria-hidden="true" />
+                                    Playing clip {activeReelIndex + 1}/{msg.clips.length}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={onStopClips}
+                                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs font-bold text-muted hover:text-ink"
+                                  >
+                                    <Square size={11} fill="currentColor" aria-hidden="true" /> Stop clips
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => onPlayClips(msg.clips!, { messageId: msg.id })}
+                                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-bold text-white hover:bg-[#392a9c]"
+                                >
+                                  <ListVideo size={13} aria-hidden="true" />
+                                  {msg.clips.length === 1
+                                    ? `Play clip only · ${reelDur}`
+                                    : `Auto-play ${msg.clips.length} clips only · ${reelDur}`}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {msg.citations && msg.citations.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-muted">
+                              Jump to:
+                            </span>
+                            {msg.citations.map((c, ci) => (
+                              <button
+                                key={ci}
+                                type="button"
+                                onClick={() => onSeekTo(c.start, true)}
+                                className="inline-flex min-h-8 items-center gap-1.5 rounded-md bg-accent-soft px-2 py-1.5 font-mono text-xs text-accent hover:underline"
+                              >
+                                <Play size={11} fill="currentColor" aria-hidden="true" /> {c.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </>

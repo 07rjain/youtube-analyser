@@ -9,18 +9,29 @@ import {
   useState,
 } from "react";
 import {
+  Check,
+  ListVideo,
   Maximize2,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
+  SkipBack,
+  SkipForward,
   AudioLines,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
+import { formatClipDuration, formatClipRange, totalClipsDuration } from "@/lib/clip-reel";
 import { SPEAKER_THEMES } from "@/lib/speaker-theme";
 import { formatTimestamp } from "@/lib/youtube";
-import type { SpeakerInfo, SponsoredSegment, TranscriptWord } from "@/types/transcript";
+import type {
+  SpeakerInfo,
+  SponsoredSegment,
+  TranscriptWord,
+  VideoClip,
+} from "@/types/transcript";
 
 declare global {
   interface Window {
@@ -74,6 +85,13 @@ export interface YouTubePlayerHandle {
   skip: (deltaSeconds: number) => void;
 }
 
+export interface ActiveClipReelView {
+  clips: VideoClip[];
+  activeIndex: number;
+  status: "active" | "completed";
+  reason?: string;
+}
+
 interface YouTubePlayerProps {
   videoId: string;
   title: string;
@@ -90,8 +108,19 @@ interface YouTubePlayerProps {
   onToggleMute: () => void;
   onPlaybackRateChange: (rate: number) => void;
   sponsoredSegments: SponsoredSegment[];
+  activeReel?: ActiveClipReelView | null;
+  onReelSelectClip?: (index: number) => void;
+  onReelPrev?: () => void;
+  onReelNext?: () => void;
+  onReelReplay?: () => void;
+  onReelContinue?: () => void;
+  onReelDismiss?: () => void;
+  onUserSeek?: (seconds: number) => void;
+  onUserPlay?: () => void;
+  onEnded?: () => void;
+  onDurationChange?: (duration: number) => void;
   onExpand: () => void;
-  onTimeUpdate: (time: number) => void;
+  onTimeUpdate: (time: number, meta?: { synthetic?: boolean }) => void;
   onPlayStateChange: (playing: boolean) => void;
 }
 
@@ -144,6 +173,17 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       onToggleMute,
       onPlaybackRateChange,
       sponsoredSegments,
+      activeReel,
+      onReelSelectClip,
+      onReelPrev,
+      onReelNext,
+      onReelReplay,
+      onReelContinue,
+      onReelDismiss,
+      onUserSeek,
+      onUserPlay,
+      onEnded,
+      onDurationChange,
       onExpand,
       onTimeUpdate,
       onPlayStateChange,
@@ -153,6 +193,12 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     const containerRef = useRef<HTMLDivElement | null>(null);
     const playerRef = useRef<YTPlayerInstance | null>(null);
     const rafRef = useRef<number | null>(null);
+    const pendingSeekRef = useRef<{ seconds: number; autoPlay: boolean } | null>(null);
+    const ytSeekGuardRef = useRef<{ target: number; expiresAt: number } | null>(null);
+    const onEndedRef = useRef(onEnded);
+    onEndedRef.current = onEnded;
+    const onDurationChangeRef = useRef(onDurationChange);
+    onDurationChangeRef.current = onDurationChange;
 
     const [isPlaying, setIsPlaying] = useState(false);
     const [currentTime, setCurrentTime] = useState(0);
@@ -168,11 +214,29 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     }, [duration]);
 
     const emitTime = useCallback(
-      (t: number) => {
+      (t: number, synthetic = false) => {
         setCurrentTime(t);
-        onTimeUpdate(t);
+        onTimeUpdate(t, synthetic ? { synthetic: true } : undefined);
       },
       [onTimeUpdate]
+    );
+
+    const emitYouTubeTick = useCallback(
+      (t: number) => {
+        const guard = ytSeekGuardRef.current;
+        if (guard) {
+          if (Math.abs(t - guard.target) <= 3.0) {
+            ytSeekGuardRef.current = null;
+          } else if (Date.now() < guard.expiresAt) {
+            // Suppress stale pre-seek timestamp reported while YouTube IFrame is buffering
+            return;
+          } else {
+            ytSeekGuardRef.current = null;
+          }
+        }
+        emitTime(t, false);
+      },
+      [emitTime]
     );
 
     useEffect(() => {
@@ -182,7 +246,9 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
       let frameId: number;
       const tick = () => {
-        emitTime(video.currentTime);
+        if (!video.seeking) {
+          emitTime(video.currentTime, false);
+        }
         frameId = requestAnimationFrame(tick);
       };
       frameId = requestAnimationFrame(tick);
@@ -209,7 +275,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           const p = playerRef.current;
           if (p && typeof p.getCurrentTime === "function") {
             const t = p.getCurrentTime();
-            if (Number.isFinite(t)) emitTime(t);
+            if (Number.isFinite(t)) emitYouTubeTick(t);
             const d = p.getDuration?.();
             if (Number.isFinite(d) && d > 0) setTotalDuration(d);
           }
@@ -257,7 +323,18 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
               if (cancelled) return;
               setPlayerReady(true);
               const d = ev.target.getDuration?.();
-              if (Number.isFinite(d) && d > 0) setTotalDuration(d);
+              if (Number.isFinite(d) && d > 0) {
+                setTotalDuration(d);
+                onDurationChangeRef.current?.(d);
+              }
+              if (pendingSeekRef.current) {
+                const queued = pendingSeekRef.current;
+                pendingSeekRef.current = null;
+                ytSeekGuardRef.current = { target: queued.seconds, expiresAt: Date.now() + 2500 };
+                ev.target.seekTo(queued.seconds, true);
+                emitTime(queued.seconds, true);
+                if (queued.autoPlay) ev.target.playVideo();
+              }
             },
             onStateChange: (ev) => {
               if (cancelled) return;
@@ -267,10 +344,14 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
               onPlayStateChange(playing);
 
               const t = ev.target.getCurrentTime?.();
-              if (Number.isFinite(t)) emitTime(t);
+              if (Number.isFinite(t)) emitYouTubeTick(t);
 
               if (playing) startSync();
               else stopSync();
+
+              if (ev.data === YTState?.ENDED) {
+                onEndedRef.current?.();
+              }
             },
           },
         });
@@ -288,7 +369,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           playerRef.current = null;
         }
       };
-    }, [videoId, useNativeVideo, emitTime, onPlayStateChange]);
+    }, [videoId, useNativeVideo, emitTime, emitYouTubeTick, onPlayStateChange]);
 
     useEffect(() => {
       if (!playerReady || useNativeVideo) return;
@@ -302,19 +383,30 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         if (useNativeVideo) {
           const video = nativeVideoRef.current;
           if (!video) return;
+          if (video.readyState < 1) {
+            pendingSeekRef.current = { seconds: clamped, autoPlay };
+            emitTime(clamped, true);
+            video.load();
+            return;
+          }
           video.currentTime = clamped;
-          emitTime(clamped);
+          emitTime(clamped, true);
           if (autoPlay) void video.play().catch(() => undefined);
           return;
         }
 
         const p = playerRef.current;
-        if (!p) return;
+        if (!p || !playerReady) {
+          pendingSeekRef.current = { seconds: clamped, autoPlay };
+          emitTime(clamped, true);
+          return;
+        }
+        ytSeekGuardRef.current = { target: clamped, expiresAt: Date.now() + 2500 };
         p.seekTo(clamped, true);
-        emitTime(clamped);
+        emitTime(clamped, true);
         if (autoPlay) p.playVideo();
       },
-      [useNativeVideo, totalDuration, emitTime]
+      [useNativeVideo, totalDuration, playerReady, emitTime]
     );
 
     const play = useCallback(() => {
@@ -336,8 +428,11 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     const togglePlay = useCallback(() => {
       if (isPlaying) pause();
-      else play();
-    }, [isPlaying, pause, play]);
+      else {
+        onUserPlay?.();
+        play();
+      }
+    }, [isPlaying, pause, play, onUserPlay]);
 
     const skip = useCallback(
       (deltaSeconds: number) => {
@@ -380,7 +475,19 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       return `linear-gradient(to right, transparent ${first}%, #bb741f ${first}% ${last}%, transparent ${last}%)`;
     });
 
+    const reelLayers = (activeReel?.clips || []).map((clip, idx) => {
+      const first = percentageAt(clip.start);
+      const last = percentageAt(clip.end);
+      const color =
+        activeReel?.status === "active" && idx === activeReel.activeIndex
+          ? "#0f9d76"
+          : "#7fd4ba";
+      return `linear-gradient(to right, transparent ${first}%, ${color} ${first}% ${last}%, transparent ${last}%)`;
+    });
+
     const nextSponsor = sponsoredSegments.find((segment) => segment.end > currentTime + 0.1);
+    const activeReelClip = activeReel?.clips[activeReel.activeIndex] ?? null;
+    const reelTotalDuration = activeReel ? totalClipsDuration(activeReel.clips) : 0;
     const caption = captionWords.length ? captionWords.map((word) => word.text).join(" ") : "Playback";
 
     return (
@@ -400,9 +507,33 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
                 onError={() => { setMediaError(true); setPlayerReady(false); }}
                 onPlay={() => updatePlayState(true)}
                 onPause={() => updatePlayState(false)}
-                onEnded={() => updatePlayState(false)}
-                onTimeUpdate={(event) => emitTime(event.currentTarget.currentTime)}
-                onLoadedMetadata={(event) => setTotalDuration(event.currentTarget.duration)}
+                onEnded={() => {
+                  updatePlayState(false);
+                  onEndedRef.current?.();
+                }}
+                onTimeUpdate={(event) => {
+                  if (!event.currentTarget.seeking) {
+                    emitTime(event.currentTarget.currentTime, false);
+                  }
+                }}
+                onLoadedMetadata={(event) => {
+                  const video = event.currentTarget;
+                  const d = video.duration;
+                  if (Number.isFinite(d) && d > 0) {
+                    setTotalDuration(d);
+                    onDurationChangeRef.current?.(d);
+                  }
+                  if (pendingSeekRef.current) {
+                    const queued = pendingSeekRef.current;
+                    pendingSeekRef.current = null;
+                    const target = Number.isFinite(d) && d > 0
+                      ? Math.max(0, Math.min(queued.seconds, d))
+                      : queued.seconds;
+                    video.currentTime = target;
+                    emitTime(target, true);
+                    if (queued.autoPlay) void video.play().catch(() => undefined);
+                  }
+                }}
               />
               {isDemo && <span className="demo-badge absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-xs font-semibold text-white sm:top-4 sm:left-4">
                 <AudioLines size={14} aria-hidden="true" /> Demo video
@@ -466,9 +597,14 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
             step={0.1}
             value={currentTime}
             disabled={!playerReady}
-            onChange={(event) => seekTo(Number(event.target.value), isPlaying)}
+            onChange={(event) => {
+              const target = Number(event.target.value);
+              onUserSeek?.(target);
+              seekTo(target, isPlaying);
+            }}
             style={{
               backgroundImage: [
+                ...reelLayers,
                 ...sponsorLayers,
                 `linear-gradient(to right, #4a3ab9 ${progressPct}%, #dce0eb ${progressPct}%)`,
               ].join(", "),
@@ -478,7 +614,11 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
             <button type="button" className="timeline-sponsor" disabled={!nextSponsor}
               aria-label="Skip past the next sponsor segment" title="Skip past the next sponsor segment"
               onClick={() => {
-                if (nextSponsor) seekTo(nextSponsor.end + 0.12, isPlaying);
+                if (nextSponsor) {
+                  const target = nextSponsor.end + 0.12;
+                  onUserSeek?.(target);
+                  seekTo(target, isPlaying);
+                }
               }}>
               <span aria-hidden="true" /> Sponsor
             </button>
@@ -532,6 +672,133 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
             <Maximize2 size={14} aria-hidden="true" /> Video
           </button>
         </div>
+
+        {activeReel && activeReel.clips.length > 0 && (
+          <div className="clip-reel-bar border-t border-line bg-[#f6f5fe] px-3 py-2 text-xs" role="region" aria-label="AI clip reel controls">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold ${
+                  activeReel.status === "completed"
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "bg-accent text-white"
+                }`}>
+                  {activeReel.status === "completed" ? (
+                    <Check size={12} aria-hidden="true" />
+                  ) : (
+                    <ListVideo size={12} aria-hidden="true" />
+                  )}
+                  {activeReel.status === "completed"
+                    ? `Done · ${activeReel.clips.length} ${activeReel.clips.length === 1 ? "clip" : "clips"}`
+                    : `Clip ${activeReel.activeIndex + 1}/${activeReel.clips.length}`}
+                </span>
+                <span className="min-w-0 truncate font-semibold text-ink">
+                  {activeReel.status === "completed"
+                    ? `Watched ${formatClipDuration(reelTotalDuration)}${totalDuration > 0 ? ` of ${formatClipDuration(totalDuration)}` : ""}`
+                    : activeReelClip?.label
+                      ? `${activeReelClip.label} (${formatClipRange(activeReelClip)})`
+                      : activeReelClip
+                        ? formatClipRange(activeReelClip)
+                        : ""}
+                </span>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                {activeReel.status === "completed" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="clip-reel-btn bg-accent-soft text-accent hover:bg-[#dfd9fa]"
+                      onClick={onReelReplay}
+                    >
+                      <RotateCcw size={13} aria-hidden="true" /> Replay
+                    </button>
+                    <button
+                      type="button"
+                      className="clip-reel-btn border border-line bg-surface text-ink hover:bg-canvas"
+                      onClick={onReelContinue}
+                    >
+                      <Play size={12} fill="currentColor" aria-hidden="true" /> Continue video
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {activeReel.clips.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          className="clip-reel-icon-btn"
+                          onClick={onReelPrev}
+                          disabled={activeReel.activeIndex <= 0}
+                          aria-label="Previous clip"
+                          title="Previous clip"
+                        >
+                          <SkipBack size={14} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="clip-reel-icon-btn"
+                          onClick={onReelNext}
+                          disabled={activeReel.activeIndex >= activeReel.clips.length - 1}
+                          aria-label="Next clip"
+                          title="Next clip"
+                        >
+                          <SkipForward size={14} aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="clip-reel-btn border border-line bg-surface text-muted hover:bg-canvas hover:text-ink"
+                      onClick={onReelDismiss}
+                      title="Exit clip reel and watch full video"
+                    >
+                      Exit clips
+                    </button>
+                  </>
+                )}
+                {activeReel.status === "completed" && (
+                  <button
+                    type="button"
+                    className="clip-reel-icon-btn"
+                    onClick={onReelDismiss}
+                    aria-label="Dismiss clip summary"
+                    title="Dismiss"
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeReel.clips.length > 1 && (
+              <div className="clip-reel-pills mt-2 flex flex-wrap gap-1.5">
+                {activeReel.clips.map((clip, idx) => {
+                  const isCurrent = activeReel.status === "active" && idx === activeReel.activeIndex;
+                  const isDone = activeReel.status === "completed" || idx < activeReel.activeIndex;
+                  return (
+                    <button
+                      key={clip.id}
+                      type="button"
+                      onClick={() => onReelSelectClip?.(idx)}
+                      aria-current={isCurrent ? "step" : undefined}
+                      title={clip.label ? `${clip.label} (${formatClipRange(clip)})` : formatClipRange(clip)}
+                      className={`inline-flex max-w-full items-center gap-1 rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition ${
+                        isCurrent
+                          ? "bg-accent text-white"
+                          : isDone
+                            ? "border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                            : "border border-line bg-surface text-muted hover:bg-accent-soft hover:text-accent"
+                      }`}
+                    >
+                      <span>{idx + 1}.</span>
+                      <span>{formatClipRange(clip)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }

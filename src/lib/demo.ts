@@ -108,6 +108,18 @@ export function getDemoTranscript(): TranscriptResponse {
 
 export const DEMO_QUESTIONS = [
   {
+    question: "Play the key moments",
+    answer:
+      "Here are the core interview tips, skipping the sponsor break:\n\n- [0:07-0:15] **Look for workarounds:** Devon explains that spreadsheets and manual fixes reveal where the problem really hurts.\n- [0:23-0:31] **Follow up on what happened next:** Specific past events are far more reliable than hypothetical predictions.",
+    keywords: /\b(important|highlight|highlights|key|moment|moments|summary|summarize|clips?|snapshots?|skip)\b/i,
+    turn: 1,
+    label: "Key interview tips",
+    clips: [
+      { id: "demo_clip_0", start: 7.9, end: 15.2, label: "Look for real workarounds" },
+      { id: "demo_clip_1", start: 23.5, end: 31.8, label: "Ask what happened next" },
+    ],
+  },
+  {
     question: "How should I start an interview?",
     answer: "Ask for a specific story. Maya suggests **“Walk me through the last time the problem came up.”** It gives you something concrete to follow up on.",
     keywords: /\b(start|opening|begin|story|first)\b/i,
@@ -134,7 +146,7 @@ export function answerDemoQuestion(
   question: string,
   transcript: TranscriptResponse,
   speakersById: Record<string, SpeakerInfo>
-): Pick<ChatMessage, "content" | "citations"> {
+): Pick<ChatMessage, "content" | "citations" | "clips" | "playerActions"> {
   const preset = DEMO_QUESTIONS.find((item) => item.question === question);
   const searchTerms = question.toLowerCase().match(/[a-z][a-z-]{3,}/g) ?? [];
   const stopWords = new Set(["what", "when", "where", "which", "with", "does", "they", "about", "this", "should", "would", "could", "tell", "mention"]);
@@ -146,6 +158,27 @@ export function answerDemoQuestion(
     return [{ turn, word: match, score }];
   }).sort((a, b) => b.score - a.score)[0];
   const suggestedAnswer = preset ?? (directMatch ? undefined : DEMO_QUESTIONS.find((item) => item.keywords.test(question)));
+
+  if (suggestedAnswer && "clips" in suggestedAnswer) {
+    const clips = suggestedAnswer.clips.map((c) => ({ ...c }));
+    return {
+      content: suggestedAnswer.answer,
+      citations: clips.map((c) => ({
+        start: c.start,
+        end: c.end,
+        label: `${formatTimestamp(c.start)}–${formatTimestamp(c.end)}  ${c.label}`,
+      })),
+      clips,
+      playerActions: [
+        {
+          type: "play_clips",
+          clips,
+          reason: "Playing the key interview tips (skipping the sponsor)",
+        },
+      ],
+    };
+  }
+
   const turn = suggestedAnswer ? transcript.turns[suggestedAnswer.turn] : directMatch?.turn;
   const start = directMatch?.word.start ?? turn?.start;
   const speaker = turn ? speakersById[turn.speakerId]?.label ?? "The speaker" : "";
@@ -153,8 +186,12 @@ export function answerDemoQuestion(
     ? `${speaker} says: “${turn.words.map((word) => word.text).join(" ")}”`
     : "This sample chat can find moments in the interview demo. Try asking about a specific word or topic, or connect Gemini for broader answers.");
   const label = suggestedAnswer?.label ?? (directMatch ? `${speaker} on ${directMatch.word.text.replace(/[^\w-]/g, "")}` : "");
+  const clips = turn
+    ? [{ id: "demo_clip_0", start: turn.start, end: turn.end, label: label || undefined }]
+    : undefined;
   return {
     content: answer,
-    citations: start !== undefined ? [{ start, label: `${formatTimestamp(start)}  ${label}` }] : undefined,
+    citations: start !== undefined ? [{ start, end: turn?.end, label: `${formatTimestamp(start)}  ${label}` }] : undefined,
+    clips,
   };
 }

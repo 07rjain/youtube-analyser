@@ -111,9 +111,17 @@ export interface FrameInspectionRecord {
   focus: string;
 }
 
+export interface VideoClip {
+  id: string;
+  start: number; // seconds
+  end: number; // seconds
+  label?: string;
+}
+
 export interface PlayerAction {
-  type: "seek" | "pause" | "play";
+  type: "seek" | "pause" | "play" | "play_clips";
   seconds?: number;
+  clips?: VideoClip[];
   reason?: string;
 }
 
@@ -123,6 +131,7 @@ export interface ChatMessage {
   content: string;
   createdAt: number;
   citations?: ChatCitation[];
+  clips?: VideoClip[];
   inspections?: FrameInspectionRecord[];
   playerActions?: PlayerAction[];
   modelUsed?: string;
@@ -158,6 +167,7 @@ export interface ChatRequestBody {
 export interface ChatResponseBody {
   answer: string;
   citations: ChatCitation[];
+  clips: VideoClip[];
   inspections: FrameInspectionRecord[];
   playerActions: PlayerAction[];
   modelUsed: string;

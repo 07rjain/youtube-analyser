@@ -27,11 +27,21 @@ import { TranscriptPreview } from "./TranscriptPreview";
 import { TranscriptViewer } from "./TranscriptViewer";
 import { UrlInputBar } from "./UrlInputBar";
 import { VideoChatPanel } from "./VideoChatPanel";
-import { YouTubePlayer, type YouTubePlayerHandle } from "./YouTubePlayer";
+import {
+  YouTubePlayer,
+  type ActiveClipReelView,
+  type YouTubePlayerHandle,
+} from "./YouTubePlayer";
+import {
+  evaluateClipPlaybackTick,
+  normalizeClips,
+  resolveAutoPlayReel,
+  resolveSponsorDuringReel,
+  type ClipArrivalLock,
+} from "@/lib/clip-reel";
 import { DEFAULT_GEMINI_MODELS, DEFAULT_MODEL_ID } from "@/lib/model-presets";
 import { parseSocialVideo } from "@/lib/social-video";
 import { answerDemoQuestion } from "@/lib/demo";
-import { formatTimestamp } from "@/lib/youtube";
 import type {
   ApiStatusResponse,
   ChatMessage,
@@ -44,7 +54,12 @@ import type {
   TranscriptResponse,
   TranscriptTurn,
   TranscriptWord,
+  VideoClip,
 } from "@/types/transcript";
+
+interface ActiveClipReelState extends ActiveClipReelView {
+  messageId: string | null;
+}
 
 const STORAGE_GEMINI_KEY = "tubescript_gemini_key";
 const STORAGE_GEMINI_MODEL = "tubescript_gemini_model";
@@ -154,6 +169,14 @@ export function Workspace() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatLoading, setChatLoading] = useState(false);
   const [autoControlPlayer, setAutoControlPlayer] = useState(true);
+
+  // AI Clip Reel auto-run state
+  const [activeReel, setActiveReel] = useState<ActiveClipReelState | null>(null);
+  const activeReelRef = useRef<ActiveClipReelState | null>(null);
+  activeReelRef.current = activeReel;
+  const [playerDuration, setPlayerDuration] = useState(0);
+  const awaitingArrivalRef = useRef<ClipArrivalLock | null>(null);
+  const lastTimeWasSyntheticRef = useRef(false);
 
   // Auto-skip ads state
   const [autoSkipAds, setAutoSkipAds] = useState(true);
@@ -266,15 +289,189 @@ export function Workspace() {
 
   const hasGeminiKey = Boolean(geminiApiKey || hasEnvKey);
 
-  // Auto-skip sponsor/ad segments when playing
+  const effectiveDuration = Math.max(transcript?.duration || 0, playerDuration);
+
+  const stopClipReel = useCallback(() => {
+    awaitingArrivalRef.current = null;
+    setActiveReel(null);
+  }, []);
+
+  const startClipReel = useCallback(
+    (
+      rawClips: VideoClip[],
+      opts?: {
+        messageId?: string | null;
+        startIndex?: number;
+        reason?: string;
+        autoPlay?: boolean;
+      }
+    ) => {
+      const normalized = normalizeClips(rawClips, {
+        duration: effectiveDuration,
+        preserveOrder: true,
+        turns: transcript?.turns,
+      });
+      if (normalized.length === 0) return;
+
+      const idx = Math.max(
+        0,
+        Math.min(opts?.startIndex ?? 0, normalized.length - 1)
+      );
+      const target = normalized[idx];
+      awaitingArrivalRef.current = {
+        clipIndex: idx,
+        targetStart: target.start,
+        targetEnd: target.end,
+        initiatedAt: Date.now(),
+      };
+      setActiveReel({
+        messageId: opts?.messageId ?? null,
+        clips: normalized,
+        activeIndex: idx,
+        status: "active",
+        reason: opts?.reason,
+      });
+      playerRef.current?.seekTo(target.start, opts?.autoPlay ?? true);
+    },
+    [effectiveDuration, transcript]
+  );
+
+  const jumpToReelClip = useCallback((index: number) => {
+    const prev = activeReelRef.current;
+    if (!prev || index < 0 || index >= prev.clips.length) return;
+    const target = prev.clips[index];
+    awaitingArrivalRef.current = {
+      clipIndex: index,
+      targetStart: target.start,
+      targetEnd: target.end,
+      initiatedAt: Date.now(),
+    };
+    setActiveReel({ ...prev, activeIndex: index, status: "active" });
+    playerRef.current?.seekTo(target.start, true);
+  }, []);
+
+  const continueAfterReel = useCallback(() => {
+    awaitingArrivalRef.current = null;
+    setActiveReel(null);
+    playerRef.current?.play();
+  }, []);
+
+  const handlePlayerEnded = useCallback(() => {
+    const prev = activeReelRef.current;
+    if (!prev || prev.status !== "active") return;
+    if (prev.activeIndex + 1 < prev.clips.length) {
+      const nextIndex = prev.activeIndex + 1;
+      const nextClip = prev.clips[nextIndex];
+      awaitingArrivalRef.current = {
+        clipIndex: nextIndex,
+        targetStart: nextClip.start,
+        targetEnd: nextClip.end,
+        initiatedAt: Date.now(),
+      };
+      setActiveReel({ ...prev, activeIndex: nextIndex, status: "active" });
+      playerRef.current?.seekTo(nextClip.start, true);
+      return;
+    }
+    awaitingArrivalRef.current = null;
+    setActiveReel({ ...prev, status: "completed" });
+  }, []);
+
+  const handleUserSeek = useCallback(
+    (seconds: number) => {
+      if (!activeReel) return;
+      if (activeReel.status === "completed") {
+        stopClipReel();
+        return;
+      }
+      const clip = activeReel.clips[activeReel.activeIndex];
+      if (!clip || seconds < clip.start - 2 || seconds > clip.end + 1) {
+        stopClipReel();
+      } else {
+        // User scrubbed inside the active clip: clear any pending arrival lock
+        awaitingArrivalRef.current = null;
+      }
+    },
+    [activeReel, stopClipReel]
+  );
+
+  const handleUserPlay = useCallback(() => {
+    if (activeReel?.status === "completed") {
+      stopClipReel();
+    }
+  }, [activeReel, stopClipReel]);
+
+  const handleTimeUpdate = useCallback(
+    (time: number, meta?: { synthetic?: boolean }) => {
+      lastTimeWasSyntheticRef.current = Boolean(meta?.synthetic);
+      setCurrentTime(time);
+    },
+    []
+  );
+
+  // Auto-advance between AI-suggested clips and pause after the final clip
+  useEffect(() => {
+    if (!activeReel || activeReel.status !== "active" || !isPlaying) return;
+    if (lastTimeWasSyntheticRef.current) return;
+
+    const decision = evaluateClipPlaybackTick({
+      clips: activeReel.clips,
+      activeIndex: activeReel.activeIndex,
+      awaitingArrival: awaitingArrivalRef.current,
+      currentTime,
+      isPlaying,
+      now: Date.now(),
+    });
+
+    if (decision.action === "arrived") {
+      awaitingArrivalRef.current = null;
+    } else if (decision.action === "advance") {
+      const nextClip = activeReel.clips[decision.nextIndex];
+      if (!nextClip) return;
+      awaitingArrivalRef.current = {
+        clipIndex: decision.nextIndex,
+        targetStart: nextClip.start,
+        targetEnd: nextClip.end,
+        initiatedAt: Date.now(),
+      };
+      setActiveReel((prev) =>
+        prev ? { ...prev, activeIndex: decision.nextIndex, status: "active" } : null
+      );
+      playerRef.current?.seekTo(nextClip.start, true);
+    } else if (decision.action === "complete") {
+      awaitingArrivalRef.current = null;
+      setActiveReel((prev) => (prev ? { ...prev, status: "completed" } : null));
+      playerRef.current?.pause();
+    }
+  }, [activeReel, currentTime, isPlaying]);
+
+  // Auto-skip sponsor/ad segments when playing (coordinated with active clip reels)
   useEffect(() => {
     if (!transcript || !isPlaying || !autoSkipAds) return;
+    if (awaitingArrivalRef.current) return;
     const ads = transcript.sponsoredSegments || [];
     if (ads.length === 0) return;
+
+    const activeClip =
+      activeReel?.status === "active"
+        ? activeReel.clips[activeReel.activeIndex] ?? null
+        : null;
 
     for (const ad of ads) {
       if (bypassedAdIdsRef.current.has(ad.id)) continue;
       if (currentTime >= ad.start && currentTime < ad.end - 0.35) {
+        const mode = resolveSponsorDuringReel(ad, activeClip);
+        if (mode === "bypass") continue;
+        if (mode === "advance_clip" && activeReel) {
+          if (activeReel.activeIndex + 1 < activeReel.clips.length) {
+            jumpToReelClip(activeReel.activeIndex + 1);
+          } else {
+            awaitingArrivalRef.current = null;
+            setActiveReel((prev) => (prev ? { ...prev, status: "completed" } : null));
+            playerRef.current?.pause();
+          }
+          break;
+        }
+
         if (skippedAdIdsRef.current.has(ad.id)) continue;
         skippedAdIdsRef.current.add(ad.id);
 
@@ -289,7 +486,7 @@ export function Workspace() {
         break;
       }
     }
-  }, [transcript, isPlaying, autoSkipAds, currentTime]);
+  }, [transcript, isPlaying, autoSkipAds, currentTime, activeReel, jumpToReelClip]);
 
   // Auto-dismiss skipped-ad toast after 6s
   useEffect(() => {
@@ -377,6 +574,8 @@ export function Workspace() {
         setSpeakerRenames({});
         setFilteredSpeakerId(null);
         setChatMessages([]);
+        stopClipReel();
+        setPlayerDuration(data.duration || 0);
         setRightTab("transcript");
         setSkippedAdToast(null);
         skippedAdIdsRef.current.clear();
@@ -395,7 +594,7 @@ export function Workspace() {
         }
       }
     },
-    [url, model, hasGeminiKey, geminiApiKey]
+    [url, model, hasGeminiKey, geminiApiKey, stopClipReel]
   );
 
   useEffect(() => {
@@ -494,15 +693,22 @@ export function Workspace() {
     ? speakersById[active.speakerId] ?? null
     : null;
 
-  const executePlayerAction = useCallback((action: PlayerAction) => {
-    if (action.type === "seek" && typeof action.seconds === "number") {
-      playerRef.current?.seekTo(action.seconds, true);
-    } else if (action.type === "pause") {
-      playerRef.current?.pause();
-    } else if (action.type === "play") {
-      playerRef.current?.play();
-    }
-  }, []);
+  const executePlayerAction = useCallback(
+    (action: PlayerAction) => {
+      if (action.type === "play_clips" && action.clips?.length) {
+        startClipReel(action.clips, { reason: action.reason });
+      } else if (action.type === "seek" && typeof action.seconds === "number") {
+        stopClipReel();
+        playerRef.current?.seekTo(action.seconds, true);
+      } else if (action.type === "pause") {
+        playerRef.current?.pause();
+      } else if (action.type === "play") {
+        if (activeReel?.status === "completed") stopClipReel();
+        playerRef.current?.play();
+      }
+    },
+    [startClipReel, stopClipReel, activeReel]
+  );
 
   const handleSendChat = useCallback(
     async (
@@ -589,6 +795,7 @@ export function Workspace() {
           content: data.answer,
           createdAt: Date.now(),
           citations: data.citations,
+          clips: data.clips,
           inspections: data.inspections,
           playerActions: data.playerActions,
           modelUsed: data.modelUsed,
@@ -596,10 +803,22 @@ export function Workspace() {
 
         setChatMessages((prev) => [...prev, assistantMsg]);
 
-        // Execute AI player takeover actions automatically when enabled
-        if (autoControlPlayer && data.playerActions?.length > 0) {
-          const lastAction = data.playerActions[data.playerActions.length - 1];
-          executePlayerAction(lastAction);
+        // Execute AI clip reel or player takeover actions automatically when enabled
+        if (autoControlPlayer) {
+          const resolved = resolveAutoPlayReel(data, {
+            duration: effectiveDuration,
+            turns: transcript.turns,
+            sponsoredSegments: transcript.sponsoredSegments,
+          });
+          if (resolved.kind === "reel") {
+            startClipReel(resolved.clips, {
+              messageId: assistantMsg.id,
+              startIndex: resolved.startIndex,
+              reason: resolved.reason,
+            });
+          } else if (resolved.kind === "action") {
+            executePlayerAction(resolved.action);
+          }
         }
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -631,6 +850,8 @@ export function Workspace() {
       isPlaying,
       speakersById,
       autoControlPlayer,
+      effectiveDuration,
+      startClipReel,
       executePlayerAction,
     ]
   );
@@ -642,30 +863,61 @@ export function Workspace() {
     []
   );
 
-  const handleSeekToWord = useCallback((word: TranscriptWord) => {
-    playerRef.current?.seekTo(word.start, true);
-  }, []);
+  const handleSeekToWord = useCallback(
+    (word: TranscriptWord) => {
+      stopClipReel();
+      playerRef.current?.seekTo(word.start, true);
+    },
+    [stopClipReel]
+  );
 
-  const handleSeekToTurn = useCallback((turn: TranscriptTurn) => {
-    playerRef.current?.seekTo(turn.start, true);
-  }, []);
+  const handleSeekToTurn = useCallback(
+    (turn: TranscriptTurn) => {
+      stopClipReel();
+      playerRef.current?.seekTo(turn.start, true);
+    },
+    [stopClipReel]
+  );
 
-  const handleSeekToTime = useCallback((seconds: number, autoPlay = true) => {
-    playerRef.current?.seekTo(seconds, autoPlay);
-  }, []);
+  const handleSeekToTime = useCallback(
+    (seconds: number, autoPlay = true) => {
+      stopClipReel();
+      playerRef.current?.seekTo(seconds, autoPlay);
+    },
+    [stopClipReel]
+  );
 
   const handleDemoQuestion = (question: string) => {
     if (transcript?.model !== "demo") return;
     const response = answerDemoQuestion(question, transcript, speakersById);
     const now = Date.now();
+    const assistantId = `demo_a_${now}`;
 
     setChatMessages((messages) => [
       ...messages,
       { id: `demo_q_${now}`, role: "user", content: question, createdAt: now },
       {
-        id: `demo_a_${now}`, role: "assistant", createdAt: now, ...response,
+        id: assistantId,
+        role: "assistant",
+        createdAt: now,
+        ...response,
       },
     ]);
+
+    if (autoControlPlayer && response.playerActions?.length) {
+      const resolved = resolveAutoPlayReel(response, {
+        duration: effectiveDuration,
+        turns: transcript.turns,
+        sponsoredSegments: transcript.sponsoredSegments,
+      });
+      if (resolved.kind === "reel") {
+        startClipReel(resolved.clips, {
+          messageId: assistantId,
+          startIndex: resolved.startIndex,
+          reason: resolved.reason,
+        });
+      }
+    }
   };
 
   const activeCaptionWords = useMemo(() => {
@@ -697,6 +949,8 @@ export function Workspace() {
     chatController.current?.abort();
     chatController.current = null;
     setChatLoading(false);
+    stopClipReel();
+    setPlayerDuration(0);
     setTranscript(null);
     setError(null);
     setMissingKeyError(false);
@@ -858,6 +1112,27 @@ export function Workspace() {
                 activeWordId={active.wordId}
                 captionWords={activeCaptionWords}
                 sponsoredSegments={transcript.sponsoredSegments || []}
+                activeReel={activeReel}
+                onReelSelectClip={jumpToReelClip}
+                onReelPrev={() => {
+                  if (activeReel && activeReel.activeIndex > 0) {
+                    jumpToReelClip(activeReel.activeIndex - 1);
+                  }
+                }}
+                onReelNext={() => {
+                  if (activeReel && activeReel.activeIndex + 1 < activeReel.clips.length) {
+                    jumpToReelClip(activeReel.activeIndex + 1);
+                  }
+                }}
+                onReelReplay={() => {
+                  if (activeReel) jumpToReelClip(0);
+                }}
+                onReelContinue={continueAfterReel}
+                onReelDismiss={stopClipReel}
+                onUserSeek={handleUserSeek}
+                onUserPlay={handleUserPlay}
+                onEnded={handlePlayerEnded}
+                onDurationChange={setPlayerDuration}
                 playbackRate={playbackRate}
                 muted={muted}
                 showCaptions={showCaptions}
@@ -868,7 +1143,7 @@ export function Workspace() {
                   top: 0,
                   behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
                 })}
-                onTimeUpdate={setCurrentTime}
+                onTimeUpdate={handleTimeUpdate}
                 onPlayStateChange={setIsPlaying}
               />
 
@@ -952,8 +1227,21 @@ export function Workspace() {
                     onOpenSettings={() => setApiKeyModalOpen(true)}
                     autoControlPlayer={autoControlPlayer}
                     onToggleAutoControl={() => setAutoControlPlayer((value) => !value)}
+                    activeReelMessageId={activeReel?.messageId ?? null}
+                    activeReelIndex={activeReel?.activeIndex ?? 0}
+                    activeReelStatus={activeReel?.status ?? null}
+                    onPlayClips={(clips, opts) =>
+                      startClipReel(clips, {
+                        messageId: opts?.messageId ?? null,
+                        reason: opts?.reason,
+                      })
+                    }
+                    onStopClips={stopClipReel}
                     onSendMessage={handleSendChat}
-                    onClearChat={() => setChatMessages([])}
+                    onClearChat={() => {
+                      stopClipReel();
+                      setChatMessages([]);
+                    }}
                     onSeekTo={(seconds, autoPlay) => {
                       setRightTab("transcript");
                       handleSeekToTime(seconds, autoPlay);
